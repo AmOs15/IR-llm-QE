@@ -270,7 +270,7 @@ def trec_eval_command(trec_file: Path, qrels_file: Path) -> str:
     """
     return (
         'JAR=$(ls .venv/lib/python3.*/site-packages/pyserini/resources/jars/*.jar | head -1) && '
-        'java -cp "$JAR" trec_eval -c -m recall.10 -m recall.100 -m ndcg_cut.10 '
+        'java -cp "$JAR" trec_eval -c -m recall.10,100 -m ndcg_cut.10 '
         f'{qrels_file} {trec_file}'
     )
 
