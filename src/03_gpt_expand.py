@@ -7,19 +7,21 @@ then performs BM25 search and evaluates results using Recall@K and nDCG@10 metri
 
 Key features:
 - LLM backend switch: ollama (Mac) / transformers (RTX), see llm_backend.py
-- Retry mechanism (--max-retries) for LLM failures
+- Every expansion is written to results/expansions_<run>.jsonl as it is produced
+- --expansions-in replays a JSONL without calling the LLM, or resumes it
+  (only missing queries go to the LLM and are appended to the same file)
 - Skipped queries are tracked and saved
-- Results saved with timestamps
 
 Usage:
     uv run python src/03_gpt_expand.py --prompt cot_agr
     uv run python src/03_gpt_expand.py --prompt simple --limit 5 --backend ollama
+    uv run python src/03_gpt_expand.py --expansions-in results/expansions_<run>.jsonl
 """
 
 import argparse
 import json
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from pyserini.search.lucene import LuceneSearcher
 from tqdm import tqdm
@@ -33,32 +35,70 @@ from qe_common import (
 )
 from qe_eval import evaluate_and_save, trec_eval_command
 from query_expansion import (
-    DEFAULT_MAX_NEW_TOKENS, DEFAULT_MAX_RETRIES, GREEDY_TEMPERATURE, expand_query,
+    DEFAULT_MAX_NEW_TOKENS, DEFAULT_MAX_RETRIES, GREEDY_TEMPERATURE,
+    Expansion, ExpansionWriter, expand_query, load_expansions,
 )
 
 
+DEFAULT_PROMPT = 'cot_agr'
+
+
 # ==========================================
-# Search
+# Phase 1: expansion (LLM)
 # ==========================================
-def search_queries_with_llm(
-    searcher: LuceneSearcher,
+def expand_all(
     topics: Dict[str, str],
-    backend: LLMBackend,
-    system_prompt: str,
+    cached: Dict[str, Expansion],
+    backend: Optional[LLMBackend],
+    prompt_name: str,
+    writer: Optional[ExpansionWriter],
     max_retries: int,
-    max_new_tokens: int,
+    max_new_tokens: int
+) -> Dict[str, Expansion]:
+    """
+    Expand every topic, reusing cached expansions and calling the LLM for the rest.
+
+    Args:
+        topics: Dictionary of query_id to query text
+        cached: Expansions loaded from --expansions-in (may be empty)
+        backend: LLM backend (None when everything is cached)
+        prompt_name: Key in prompt.PROMPTS
+        writer: Where new expansions are appended
+        max_retries: Maximum LLM attempts per query
+        max_new_tokens: LLM generation budget (reasoning + output)
+
+    Returns:
+        Dictionary mapping query_id to Expansion
+    """
+    expansions = {qid: cached[qid] for qid in topics if qid in cached}
+    pending = {qid: q for qid, q in topics.items() if qid not in cached}
+
+    print(f"\nReusing {len(expansions)} cached expansions, expanding {len(pending)} with the LLM...")
+
+    for query_id, original_query in tqdm(pending.items(), desc="Expanding"):
+        expansion = expand_query(
+            query_id, original_query, backend, PROMPTS[prompt_name], prompt_name,
+            max_retries, max_new_tokens)
+        writer.write(expansion)
+        expansions[query_id] = expansion
+
+    return expansions
+
+
+# ==========================================
+# Phase 2: search (BM25)
+# ==========================================
+def search_expanded_queries(
+    searcher: LuceneSearcher,
+    expansions: Dict[str, Expansion],
     top_k: int = TOP_K
 ) -> Tuple[Dict[str, List[Tuple[str, float]]], List[Tuple[str, str, str]]]:
     """
-    Perform BM25 search for all queries with LLM expansion.
+    Perform BM25 search for every successfully expanded query.
 
     Args:
         searcher: Pyserini LuceneSearcher
-        topics: Dictionary of query_id to query text
-        backend: LLM backend
-        system_prompt: System prompt text
-        max_retries: Maximum LLM attempts per query
-        max_new_tokens: LLM generation budget (reasoning + output)
+        expansions: Dictionary of query_id to Expansion
         top_k: Number of top documents to retrieve
 
     Returns:
@@ -69,15 +109,12 @@ def search_queries_with_llm(
     results = {}
     skipped_queries = []
 
-    print(f"\nExpanding and searching {len(topics)} queries...")
+    print(f"\nSearching {len(expansions)} queries...")
 
-    for query_id, original_query in tqdm(topics.items(), desc="Processing"):
-        expansion = expand_query(
-            query_id, original_query, backend, system_prompt, max_retries, max_new_tokens)
-
+    for query_id, expansion in tqdm(expansions.items(), desc="Searching"):
         if not expansion.ok:
             # Skip this query
-            skipped_queries.append((query_id, original_query, expansion.error))
+            skipped_queries.append((query_id, expansion.original, expansion.error))
             continue
 
         try:
@@ -85,7 +122,7 @@ def search_queries_with_llm(
             results[query_id] = [(hit.docid, hit.score) for hit in hits]
         except Exception as e:
             # Unexpected error during search
-            skipped_queries.append((query_id, original_query, f"Search error: {str(e)}"))
+            skipped_queries.append((query_id, expansion.original, f"Search error: {str(e)}"))
 
     return results, skipped_queries
 
@@ -167,49 +204,87 @@ def parse_args() -> argparse.Namespace:
         '--backend', choices=BACKEND_CHOICES, default='auto',
         help="LLM backend (default: auto = CUDA -> transformers, else ollama)")
     parser.add_argument(
-        '--prompt', choices=sorted(PROMPTS), default='cot_agr',
-        help="System prompt for expansion (default: cot_agr)")
+        '--prompt', choices=sorted(PROMPTS), default=None,
+        help=f"System prompt for expansion (default: {DEFAULT_PROMPT}, or the one in --expansions-in)")
     parser.add_argument(
         '--max-retries', type=int, default=DEFAULT_MAX_RETRIES,
         help=f"Maximum LLM attempts per query (default: {DEFAULT_MAX_RETRIES})")
     parser.add_argument(
         '--max-new-tokens', type=int, default=DEFAULT_MAX_NEW_TOKENS,
         help=f"LLM generation budget incl. reasoning (default: {DEFAULT_MAX_NEW_TOKENS})")
+    parser.add_argument(
+        '--expansions-in', type=Path, default=None,
+        help="Reuse expansions from this JSONL; missing queries are expanded and appended to it")
     return parser.parse_args()
+
+
+def resolve_prompt(requested: Optional[str], cached: Dict[str, Expansion]) -> str:
+    """Pick the prompt, refusing to mix prompts within one expansions file."""
+    cached_prompts = {e.prompt for e in cached.values()}
+    if len(cached_prompts) > 1:
+        raise SystemExit(f"✗ --expansions-in mixes prompts: {sorted(cached_prompts)}")
+    if cached_prompts:
+        (cached_prompt,) = cached_prompts
+        if requested is not None and requested != cached_prompt:
+            raise SystemExit(f"✗ --prompt {requested} does not match --expansions-in ({cached_prompt})")
+        return cached_prompt
+    return requested or DEFAULT_PROMPT
 
 
 def main():
     """Main function to run LLM-based query expansion, search, and evaluation."""
     args = parse_args()
-    system_prompt = PROMPTS[args.prompt]
 
     print("=" * 60)
     print("GPT-OSS-20B Query Expansion with BM25 Search")
     print("=" * 60)
 
-    # Resolve the backend first: it is part of the run name
-    print_section("Initializing LLM")
-    backend = create_backend(args.backend)
-
-    run_name, timestamp = make_run_name(f"gpt_expand_{args.prompt}_{backend.name}", args.run_name)
     results_dir = ensure_results_dir()
-
-    print(f"\nRun name: {run_name}")
-    print(f"Timestamp: {timestamp.isoformat()}")
-    print(f"Model: {backend.model}")
-    print(f"Prompt: {args.prompt}")
-    print(f"Max retries per query: {args.max_retries}")
-    print(f"Max new tokens: {args.max_new_tokens}")
 
     print_section("Loading Data")
     topics, qrels = load_eval_data(args.limit)
 
+    cached = {}
+    if args.expansions_in is not None:
+        cached = load_expansions(args.expansions_in)
+        print(f"✓ Loaded {len(cached)} expansions from {args.expansions_in}")
+    prompt_name = resolve_prompt(args.prompt, cached)
+    needs_llm = any(qid not in cached for qid in topics)
+
+    # Resolve the backend first: it is part of the run name
+    print_section("Initializing LLM")
+    backend = None
+    if needs_llm:
+        backend = create_backend(args.backend)
+        backend_name = backend.name
+        backend_info = backend.describe()
+    else:
+        cached_backends = sorted({cached[qid].backend for qid in topics})
+        backend_name = "+".join(cached_backends)
+        backend_info = {'backend': backend_name, 'model': None, 'replayed': True}
+        print(f"All queries are cached: replaying without the LLM (backend: {backend_name})")
+
+    run_name, timestamp = make_run_name(f"gpt_expand_{prompt_name}_{backend_name}", args.run_name)
+    expansions_file = args.expansions_in or results_dir / f"expansions_{run_name}.jsonl"
+
+    print(f"\nRun name: {run_name}")
+    print(f"Timestamp: {timestamp.isoformat()}")
+    print(f"Model: {backend_info.get('model')}")
+    print(f"Prompt: {prompt_name}")
+    print(f"Max retries per query: {args.max_retries}")
+    print(f"Max new tokens: {args.max_new_tokens}")
+    print(f"Expansions: {expansions_file}")
+
     print_section("Initializing BM25 Searcher")
     searcher = open_searcher(args.index)
 
-    print_section("Expanding Queries and Searching")
-    results, skipped_queries = search_queries_with_llm(
-        searcher, topics, backend, system_prompt, args.max_retries, args.max_new_tokens, top_k=TOP_K)
+    print_section("Expanding Queries")
+    with ExpansionWriter(expansions_file) as writer:
+        expansions = expand_all(
+            topics, cached, backend, prompt_name, writer, args.max_retries, args.max_new_tokens)
+
+    print_section("Searching")
+    results, skipped_queries = search_expanded_queries(searcher, expansions, top_k=TOP_K)
 
     print(f"\n✓ Search completed")
     print(f"  Retrieved top-{TOP_K} documents for {len(results)} queries")
@@ -229,28 +304,30 @@ def main():
     files = evaluate_and_save(
         results, qrels, results_dir, run_name, timestamp.isoformat(),
         parameters={'bm25_k1': BM25_K1, 'bm25_b': BM25_B, 'top_k': TOP_K},
-        model=backend.model,
-        query_expansion=args.prompt,
+        model=backend_info.get('model'),
+        query_expansion=prompt_name,
         max_retries=args.max_retries,
         num_queries_total=len(topics),
         num_queries_processed=len(results),
         num_queries_skipped=len(skipped_queries),
         skipped_queries=[qid for qid, _, _ in skipped_queries],
+        expansions_file=str(expansions_file),
         environment={
             **run_meta(args),
-            **backend.describe(),
-            'prompt': args.prompt,
+            **backend_info,
+            'prompt': prompt_name,
             'temperature': GREEDY_TEMPERATURE,
             'max_new_tokens': args.max_new_tokens,
             'max_retries': args.max_retries,
         },
     )
+    files['expansions'] = expansions_file
     if skipped_file is not None:
         files['skipped'] = skipped_file
 
     print_section("Files Saved")
     for kind, path in files.items():
-        print(f"  {kind:7s}: {path}")
+        print(f"  {kind:10s}: {path}")
 
     print("\nOfficial evaluation (run from project root):")
     print(f"  {trec_eval_command(files['trec'].relative_to(PROJECT_ROOT), QRELS_FILE.relative_to(PROJECT_ROOT))}")

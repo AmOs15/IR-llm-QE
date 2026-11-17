@@ -5,9 +5,11 @@ Used by 03_gpt_expand.py. The LLM runtime itself lives in llm_backend.py.
 """
 
 import json
+import os
 import re
-from dataclasses import dataclass
-from typing import List, Optional
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Dict, List, Optional
 
 from llm_backend import LLMBackend
 
@@ -20,6 +22,8 @@ DEFAULT_MAX_NEW_TOKENS = 2048
 # Greedy decoding returns the same output for the same request, so many retries
 # only help with transient errors (e.g. a dropped connection).
 DEFAULT_MAX_RETRIES = 3
+# Expansion records are fsync'ed every N queries
+FLUSH_EVERY = 20
 
 
 @dataclass
@@ -34,6 +38,7 @@ class Expansion:
     error: Optional[str]
     reasoning_len: int
     backend: str
+    prompt: str
 
 
 def parse_llm_output(llm_response: str) -> Optional[List[str]]:
@@ -77,6 +82,7 @@ def expand_query(
     query_text: str,
     backend: LLMBackend,
     system_prompt: str,
+    prompt_name: str,
     max_retries: int = DEFAULT_MAX_RETRIES,
     max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS
 ) -> Expansion:
@@ -88,6 +94,7 @@ def expand_query(
         query_text: Original query text
         backend: LLM backend
         system_prompt: System prompt text
+        prompt_name: Prompt name recorded with the result
         max_retries: Maximum number of attempts
         max_new_tokens: Generation budget (reasoning + output)
 
@@ -120,6 +127,7 @@ def expand_query(
                 error=None,
                 reasoning_len=reasoning_len,
                 backend=backend.name,
+                prompt=prompt_name,
             )
 
         except Exception as e:
@@ -135,4 +143,67 @@ def expand_query(
         error=error_msg,
         reasoning_len=reasoning_len,
         backend=backend.name,
+        prompt=prompt_name,
     )
+
+
+# ==========================================
+# Expansion records (JSONL, one query per line)
+# ==========================================
+class ExpansionWriter:
+    """
+    Append expansions to a JSONL file as they are produced.
+
+    Open it before the expensive loop so a crash keeps everything done so far;
+    the file can be passed back via --expansions-in to resume or replay.
+    """
+
+    def __init__(self, path: Path, flush_every: int = FLUSH_EVERY):
+        self.path = path
+        self.flush_every = flush_every
+        self.count = 0
+        self.f = open(path, 'a', encoding='utf-8')
+
+    def write(self, expansion: Expansion) -> None:
+        self.f.write(json.dumps(asdict(expansion), ensure_ascii=False) + '\n')
+        self.count += 1
+        # Always sync the first record so a broken setup shows up immediately
+        if self.count == 1 or self.count % self.flush_every == 0:
+            self.sync()
+
+    def sync(self) -> None:
+        self.f.flush()
+        os.fsync(self.f.fileno())
+
+    def close(self) -> None:
+        self.sync()
+        self.f.close()
+
+    def __enter__(self) -> "ExpansionWriter":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+def load_expansions(path: Path) -> Dict[str, Expansion]:
+    """
+    Load expansion records written by ExpansionWriter.
+
+    A truncated last line (crash mid-write) is ignored.
+
+    Returns:
+        Dictionary mapping query_id to Expansion (later lines win)
+    """
+    expansions = {}
+    with open(path, 'r', encoding='utf-8') as f:
+        for line_no, line in enumerate(f, start=1):
+            if not line.strip():
+                continue
+            try:
+                record = Expansion(**json.loads(line))
+            except (json.JSONDecodeError, TypeError) as e:
+                print(f"⚠ Ignoring malformed line {line_no} in {path}: {e}")
+                continue
+            expansions[record.query_id] = record
+    return expansions
