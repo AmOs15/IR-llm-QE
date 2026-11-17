@@ -2,8 +2,24 @@
 Evaluation metrics and TREC run output shared by the 03_* experiment scripts.
 """
 
+import csv
+import json
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Tuple
+
+
+# BM25 scores reported in the MIRACL paper (reference only)
+OFFICIAL_MIRACL_BM25_JA = {
+    'recall_100': 0.8048,
+    'ndcg_10': 0.3689,
+}
+
+# BM25 scores measured with our own index in 2025; all diffs are taken against this
+MEASURED_BASELINE = {
+    'recall_10': 0.4055,
+    'recall_100': 0.7501,
+    'ndcg_10': 0.2934,
+}
 
 
 def save_trec_results(
@@ -147,3 +163,158 @@ def evaluate_results(
     metrics['ndcg_10'] = calculate_ndcg_at_k(results, qrels, k=10)
 
     return metrics
+
+
+def baseline_comparison(metrics: Dict[str, float]) -> Dict[str, float]:
+    """Differences from MEASURED_BASELINE, keyed as <metric>_diff."""
+    return {
+        f"{metric_name}_diff": metrics[metric_name] - baseline_value
+        for metric_name, baseline_value in MEASURED_BASELINE.items()
+        if metric_name in metrics
+    }
+
+
+def save_evaluation_json(
+    metrics: Dict[str, float],
+    output_file: Path,
+    run_name: str,
+    timestamp: str,
+    parameters: Dict[str, Any],
+    **extra: Any
+) -> None:
+    """
+    Save evaluation results in JSON format.
+
+    Args:
+        metrics: Dictionary of metric names to values
+        output_file: Path to output JSON file
+        run_name: Name of the run
+        timestamp: ISO format timestamp
+        parameters: Search parameters (BM25, RM3, ...) used
+        **extra: Script-specific fields (num_queries, environment, ...)
+    """
+    report = {
+        'run_name': run_name,
+        'timestamp': timestamp,
+        'metrics': metrics,
+        'baseline_comparison': baseline_comparison(metrics),
+        'parameters': parameters,
+        **extra,
+        'measured_baseline': MEASURED_BASELINE,
+        'official_miracl_baseline': OFFICIAL_MIRACL_BM25_JA,
+    }
+
+    with open(output_file, 'w', encoding='utf-8') as f:
+        json.dump(report, f, indent=2, ensure_ascii=False)
+
+
+def save_evaluation_csv(
+    metrics: Dict[str, float],
+    output_file: Path
+) -> None:
+    """
+    Save evaluation results in CSV format.
+
+    Args:
+        metrics: Dictionary of metric names to values
+        output_file: Path to output CSV file
+    """
+    with open(output_file, 'w', encoding='utf-8', newline='') as f:
+        writer = csv.writer(f)
+
+        # Write header
+        writer.writerow(['metric', 'value', 'baseline', 'difference'])
+
+        # Write metrics
+        for metric_name, value in sorted(metrics.items()):
+            baseline_value = MEASURED_BASELINE.get(metric_name, None)
+
+            if baseline_value is not None:
+                diff = value - baseline_value
+                writer.writerow([metric_name, f"{value:.4f}", f"{baseline_value:.4f}", f"{diff:+.4f}"])
+            else:
+                writer.writerow([metric_name, f"{value:.4f}", '-', '-'])
+
+
+def print_evaluation_summary(metrics: Dict[str, float]) -> None:
+    """
+    Print evaluation results to stdout.
+
+    Args:
+        metrics: Dictionary of metric names to values
+    """
+    print("\n" + "=" * 60)
+    print("Evaluation Results")
+    print("=" * 60)
+
+    for metric_name, value in sorted(metrics.items()):
+        baseline_value = MEASURED_BASELINE.get(metric_name)
+
+        if baseline_value is not None:
+            diff = value - baseline_value
+            status = "✓" if diff >= 0 else "✗"
+            print(f"  {status} {metric_name:12s}: {value:.4f}  (baseline: {baseline_value:.4f}, diff: {diff:+.4f})")
+        else:
+            print(f"    {metric_name:12s}: {value:.4f}")
+
+    print("\n  Note: metrics average over queries with results only.")
+    print("  Use trec_eval -c for numbers over all judged queries.")
+
+
+def trec_eval_command(trec_file: Path, qrels_file: Path) -> str:
+    """
+    Shell command for Anserini's bundled trec_eval.
+
+    -c averages over every query in qrels (missing queries count as 0),
+    which is the correct denominator when some queries were skipped.
+    """
+    return (
+        'JAR=$(ls .venv/lib/python3.*/site-packages/pyserini/resources/jars/*.jar | head -1) && '
+        'java -cp "$JAR" trec_eval -c -m recall.10 -m recall.100 -m ndcg_cut.10 '
+        f'{qrels_file} {trec_file}'
+    )
+
+
+def evaluate_and_save(
+    results: Dict[str, List[Tuple[str, float]]],
+    qrels: Dict[str, Dict[str, int]],
+    results_dir: Path,
+    run_name: str,
+    timestamp: str,
+    parameters: Dict[str, Any],
+    **extra: Any
+) -> Dict[str, Path]:
+    """
+    Write the TREC run, evaluate it, and write eval JSON / CSV.
+
+    Args:
+        results: Dictionary of query_id to list of (doc_id, score) tuples
+        qrels: Dictionary of query_id to dict of doc_id to relevance
+        results_dir: Output directory (must already exist)
+        run_name: Name of the run
+        timestamp: ISO format timestamp
+        parameters: Search parameters recorded in the JSON
+        **extra: Extra JSON fields passed to save_evaluation_json
+
+    Returns:
+        Dictionary of output kind to file path
+    """
+    files = {
+        'trec': results_dir / f"{run_name}.trec",
+        'json': results_dir / f"eval_{run_name}.json",
+        'csv': results_dir / f"eval_{run_name}.csv",
+    }
+
+    print(f"Saving TREC results to {files['trec']}...")
+    save_trec_results(results, files['trec'], run_name)
+
+    metrics = evaluate_results(results, qrels)
+
+    print(f"Saving JSON to {files['json']}...")
+    save_evaluation_json(metrics, files['json'], run_name, timestamp, parameters, **extra)
+
+    print(f"Saving CSV to {files['csv']}...")
+    save_evaluation_csv(metrics, files['csv'])
+
+    print_evaluation_summary(metrics)
+    return files

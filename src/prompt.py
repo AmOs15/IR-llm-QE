@@ -112,6 +112,16 @@ Step 3. **Refine (精緻化)**: 抽出した語が、検索意図から逸脱し
 """
 
 
+# ==========================================
+# --prompt で選択できるプロンプト
+# ==========================================
+PROMPTS = {
+    'simple': PROMPT_SIMPLE_TEMPLATE,
+    'cot_agr': PROMPT_COT_AGR_TEMPLATE,
+    'cot_virtual': PROMPT_COT_VIRTUAL_ANSWER_TEMPLATE,
+}
+
+
 # 過去のプロンプト
 LLM_SYSTEM_PROMPT = """あなたは「日本語クエリ拡張の類似語ジェネレータ」です。目的は、文書検索（IR）の再現率を高めつつ、精度低下（クエリ・ドリフト）を最小化することです。
 

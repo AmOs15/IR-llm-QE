@@ -7,47 +7,43 @@ then performs BM25 search and evaluates results using Recall@K and nDCG@10 metri
 
 Key features:
 - LLM-based query expansion with similar words
-- Retry mechanism (max 3 attempts) for LLM failures
+- Retry mechanism (--max-retries) for LLM failures
 - Skipped queries are tracked and saved
 - Results saved with timestamps
+
+Usage:
+    uv run python src/03_gpt_expand.py --prompt cot_agr
+    uv run python src/03_gpt_expand.py --prompt simple --limit 5
 """
 
-import csv
+import argparse
 import json
 import re
-from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Tuple, Optional, Any
+from typing import Dict, List, Optional, Tuple
 
 from pyserini.search.lucene import LuceneSearcher
 from tqdm import tqdm
 
-from qe_common import load_topics, load_qrels
-from qe_eval import save_trec_results, evaluate_results
+from prompt import PROMPTS
+from qe_common import (
+    BM25_B, BM25_K1, PROJECT_ROOT, QRELS_FILE, TOP_K,
+    add_common_args, ensure_results_dir, load_eval_data, make_run_name,
+    open_searcher, print_section, run_meta,
+)
+from qe_eval import evaluate_and_save, trec_eval_command
 
-from prompt import PROMPT_SIMPLE_TEMPLATE, PROMPT_COT_AGR_TEMPLATE, PROMPT_COT_VIRTUAL_ANSWER_TEMPLATE
-
-
-# Official MIRACL Japanese baseline scores for comparison
-OFFICIAL_BASELINE = {
-    'recall_100': 0.8048,
-    'ndcg_10': 0.3689,
-}
-BASELINE_SCORE ={
-    'ndcg_10': 0.2934,
-    "recall_10": 0.4055,
-    'recall_100': 0.7501
-}
 
 # LLM configuration
-MAX_RETRIES = 10
+# Decoding is greedy, so retrying the identical request rarely helps.
+DEFAULT_MAX_RETRIES = 3
 LLM_MODEL_NAME = "openai/gpt-oss-20b"
-
-# LLM_SYSTEM_PROMPT = PROMPT_SIMPLE_TEMPLATE
-LLM_SYSTEM_PROMPT = PROMPT_COT_AGR_TEMPLATE
-# LLM_SYSTEM_PROMPT = PROMPT_COT_VIRTUAL_ANSWER_TEMPLATE
+MAX_NEW_TOKENS = 2048
 
 
+# ==========================================
+# LLM
+# ==========================================
 def initialize_llm():
     """
     Initialize the LLM pipeline for query expansion.
@@ -111,7 +107,8 @@ def parse_llm_output(llm_response: str) -> Optional[List[str]]:
 def expand_query_with_llm(
     query_text: str,
     generator,
-    max_retries: int = MAX_RETRIES
+    system_prompt: str,
+    max_retries: int = DEFAULT_MAX_RETRIES
 ) -> Tuple[bool, Optional[str], Optional[str]]:
     """
     Expand query using LLM with retry mechanism.
@@ -119,6 +116,7 @@ def expand_query_with_llm(
     Args:
         query_text: Original query text
         generator: Transformers pipeline object
+        system_prompt: System prompt text
         max_retries: Maximum number of retry attempts
 
     Returns:
@@ -128,14 +126,14 @@ def expand_query_with_llm(
         try:
             # Prepare messages
             messages = [
-                {"role": "system", "content": LLM_SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": query_text},
             ]
 
             # Generate response
             outputs = generator(
                 messages,
-                max_new_tokens=2048,
+                max_new_tokens=MAX_NEW_TOKENS,
             )
 
             # Extract generated text
@@ -171,11 +169,16 @@ def expand_query_with_llm(
     return (False, query_text, "Max retries exceeded")
 
 
+# ==========================================
+# Search
+# ==========================================
 def search_queries_with_llm(
     searcher: LuceneSearcher,
     topics: Dict[str, str],
     generator,
-    top_k: int = 100
+    system_prompt: str,
+    max_retries: int,
+    top_k: int = TOP_K
 ) -> Tuple[Dict[str, List[Tuple[str, float]]], List[Tuple[str, str, str]]]:
     """
     Perform BM25 search for all queries with LLM expansion.
@@ -184,6 +187,8 @@ def search_queries_with_llm(
         searcher: Pyserini LuceneSearcher
         topics: Dictionary of query_id to query text
         generator: LLM pipeline
+        system_prompt: System prompt text
+        max_retries: Maximum LLM attempts per query
         top_k: Number of top documents to retrieve
 
     Returns:
@@ -203,7 +208,8 @@ def search_queries_with_llm(
             success, expanded_query, error_msg = expand_query_with_llm(
                 original_query,
                 generator,
-                max_retries=MAX_RETRIES
+                system_prompt,
+                max_retries=max_retries
             )
             queries.append(expanded_query)
 
@@ -226,11 +232,15 @@ def search_queries_with_llm(
     return results, skipped_queries, queries
 
 
+# ==========================================
+# Output
+# ==========================================
 def save_skipped_queries(
     skipped_queries: List[Tuple[str, str, str]],
     output_file: Path,
     run_name: str,
-    timestamp: str
+    timestamp: str,
+    max_retries: int
 ) -> None:
     """
     Save skipped queries information to JSON file.
@@ -240,18 +250,19 @@ def save_skipped_queries(
         output_file: Path to output JSON file
         run_name: Name of the run
         timestamp: ISO format timestamp
+        max_retries: Maximum LLM attempts per query
     """
     skipped_data = {
         'run_name': run_name,
         'timestamp': timestamp,
         'total_skipped': len(skipped_queries),
-        'max_retries_per_query': MAX_RETRIES,
+        'max_retries_per_query': max_retries,
         'skipped_details': [
             {
                 'query_id': qid,
                 'query_text': qtext,
                 'error': error,
-                'attempts': MAX_RETRIES
+                'attempts': max_retries
             }
             for qid, qtext, error in skipped_queries
         ]
@@ -259,113 +270,6 @@ def save_skipped_queries(
 
     with open(output_file, 'w', encoding='utf-8') as f:
         json.dump(skipped_data, f, indent=2, ensure_ascii=False)
-
-
-def save_evaluation_json(
-    metrics: Dict[str, float],
-    output_file: Path,
-    run_name: str,
-    timestamp: str,
-    num_queries_total: int,
-    num_queries_processed: int,
-    num_queries_skipped: int,
-    skipped_query_ids: List[str],
-    bm25_params: Dict[str, float]
-) -> None:
-    """
-    Save evaluation results in JSON format.
-
-    Args:
-        metrics: Dictionary of metric names to values
-        output_file: Path to output JSON file
-        run_name: Name of the run
-        timestamp: ISO format timestamp
-        num_queries_total: Total number of queries
-        num_queries_processed: Number of queries successfully processed
-        num_queries_skipped: Number of queries skipped
-        skipped_query_ids: List of skipped query IDs
-        bm25_params: BM25 parameters used
-    """
-    # Calculate differences from official baseline
-    baseline_comparison = {}
-    for metric_name, baseline_value in BASELINE_SCORE.items():
-        if metric_name in metrics:
-            diff = metrics[metric_name] - baseline_value
-            baseline_comparison[f"{metric_name}_diff"] = diff
-
-    # Create evaluation report
-    report = {
-        'run_name': run_name,
-        'timestamp': timestamp,
-        'model': LLM_MODEL_NAME,
-        'query_expansion': 'llm_similar_words',
-        'max_retries': MAX_RETRIES,
-        'metrics': metrics,
-        'baseline_comparison': baseline_comparison,
-        'parameters': {
-            'bm25_k1': bm25_params['k1'],
-            'bm25_b': bm25_params['b'],
-            'top_k': bm25_params['top_k'],
-        },
-        'num_queries_total': num_queries_total,
-        'num_queries_processed': num_queries_processed,
-        'num_queries_skipped': num_queries_skipped,
-        'skipped_queries': skipped_query_ids,
-        'official_baseline': BASELINE_SCORE,
-    }
-
-    with open(output_file, 'w', encoding='utf-8') as f:
-        json.dump(report, f, indent=2, ensure_ascii=False)
-
-
-def save_evaluation_csv(
-    metrics: Dict[str, float],
-    output_file: Path
-) -> None:
-    """
-    Save evaluation results in CSV format.
-
-    Args:
-        metrics: Dictionary of metric names to values
-        output_file: Path to output CSV file
-    """
-    with open(output_file, 'w', encoding='utf-8', newline='') as f:
-        writer = csv.writer(f)
-
-        # Write header
-        writer.writerow(['metric', 'value', 'baseline', 'difference'])
-
-        # Write metrics
-        for metric_name, value in sorted(metrics.items()):
-            baseline_value = BASELINE_SCORE.get(metric_name, None)
-
-            if baseline_value is not None:
-                diff = value - baseline_value
-                writer.writerow([metric_name, f"{value:.4f}", f"{baseline_value:.4f}", f"{diff:+.4f}"])
-            else:
-                writer.writerow([metric_name, f"{value:.4f}", '-', '-'])
-
-
-def print_evaluation_summary(metrics: Dict[str, float]) -> None:
-    """
-    Print evaluation results to stdout.
-
-    Args:
-        metrics: Dictionary of metric names to values
-    """
-    print("\n" + "=" * 60)
-    print("Evaluation Results")
-    print("=" * 60)
-
-    for metric_name, value in sorted(metrics.items()):
-        baseline_value = BASELINE_SCORE.get(metric_name)
-
-        if baseline_value is not None:
-            diff = value - baseline_value
-            status = "✓" if diff >= 0 else "✗"
-            print(f"  {status} {metric_name:12s}: {value:.4f}  (baseline: {baseline_value:.4f}, diff: {diff:+.4f})")
-        else:
-            print(f"    {metric_name:12s}: {value:.4f}")
 
 
 def print_skipped_summary(
@@ -398,193 +302,92 @@ def print_skipped_summary(
             print(f"\nSkipped query IDs (first 20): {', '.join(skipped_ids)}, ...")
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_common_args(parser)
+    parser.add_argument(
+        '--prompt', choices=sorted(PROMPTS), default='cot_agr',
+        help="System prompt for expansion (default: cot_agr)")
+    parser.add_argument(
+        '--max-retries', type=int, default=DEFAULT_MAX_RETRIES,
+        help=f"Maximum LLM attempts per query (default: {DEFAULT_MAX_RETRIES})")
+    return parser.parse_args()
+
+
 def main():
     """Main function to run LLM-based query expansion, search, and evaluation."""
+    args = parse_args()
+    system_prompt = PROMPTS[args.prompt]
+
     print("=" * 60)
     print("GPT-OSS-20B Query Expansion with BM25 Search")
     print("=" * 60)
 
-    # Define paths
-    base_dir = Path(__file__).parent.parent
-    index_dir = base_dir / "indexes" / "miracl-ja-bm25"
-    topics_file = base_dir / "data" / "topics" / "topics.dev.tsv"
-    qrels_file = base_dir / "data" / "qrels" / "qrels.dev.tsv"
-    results_dir = base_dir / "results"
-
-    # Create timestamp for filenames
-    timestamp = datetime.now()
-    timestamp_str = timestamp.strftime("%Y%m%d_%H%M%S")
-    run_name = f"gpt_expand_{timestamp_str}"
+    run_name, timestamp = make_run_name(f"gpt_expand_{args.prompt}", args.run_name)
+    results_dir = ensure_results_dir()
 
     print(f"\nRun name: {run_name}")
     print(f"Timestamp: {timestamp.isoformat()}")
     print(f"Model: {LLM_MODEL_NAME}")
-    print(f"Prompt: {LLM_SYSTEM_PROMPT}")
-    print(f"Max retries per query: {MAX_RETRIES}")
+    print(f"Prompt: {args.prompt}")
+    print(f"Max retries per query: {args.max_retries}")
 
-    # Check prerequisites
-    print("\n" + "=" * 60)
-    print("Checking Prerequisites")
-    print("=" * 60)
+    print_section("Loading Data")
+    topics, qrels = load_eval_data(args.limit)
 
-    if not index_dir.exists():
-        print(f"✗ Index not found at {index_dir}")
-        print("\nPlease create the index first:")
-        print("  uv run python src/02_index.py")
-        return 1
+    print_section("Initializing BM25 Searcher")
+    searcher = open_searcher(args.index)
 
-    if not topics_file.exists():
-        print(f"✗ Topics file not found at {topics_file}")
-        print("\nPlease download the data first:")
-        print("  uv run python src/01_download.py")
-        return 1
-
-    if not qrels_file.exists():
-        print(f"✗ Qrels file not found at {qrels_file}")
-        print("\nPlease download the data first:")
-        print("  uv run python src/01_download.py")
-        return 1
-
-    print(f"✓ Index found: {index_dir}")
-    print(f"✓ Topics found: {topics_file}")
-    print(f"✓ Qrels found: {qrels_file}")
-
-    # Initialize LLM
-    print("\n" + "=" * 60)
-    print("Initializing LLM")
-    print("=" * 60)
-
+    print_section("Initializing LLM")
     generator = initialize_llm()
     if generator is None:
         print("\n✗ Failed to initialize LLM. Cannot proceed.")
-        print("\nCheck your LLM backend:")
-        print("  ollama       : ollama serve  (and: ollama pull gpt-oss:20b)")
-        print("  transformers : uv sync --extra cuda   # RTX / CUDA only")
         return 1
 
-    # Load data
-    print("\n" + "=" * 60)
-    print("Loading Data")
-    print("=" * 60)
-
-    print("Loading topics...")
-    topics = load_topics(topics_file)
-    # Debug:
-    # topics = dict(list(topics.items())[:100])
-    print(f"✓ Loaded {len(topics)} queries")
-
-    print("Loading qrels...")
-    qrels = load_qrels(qrels_file)
-    num_qrels = sum(len(docs) for docs in qrels.values())
-    print(f"✓ Loaded {num_qrels} relevance judgments for {len(qrels)} queries")
-
-    # Initialize searcher
-    print("\n" + "=" * 60)
-    print("Initializing BM25 Searcher")
-    print("=" * 60)
-
-    print(f"Loading index from {index_dir}...")
-    searcher = LuceneSearcher(str(index_dir))
-    searcher.set_language('ja')
-
-    # Set BM25 parameters
-    bm25_k1 = 1.2
-    bm25_b = 0.75
-    searcher.set_bm25(k1=bm25_k1, b=bm25_b)
-
-    print(f"✓ Searcher initialized")
-    print(f"  BM25 parameters: k1={bm25_k1}, b={bm25_b}")
-
-    # Perform LLM expansion and search
-    print("\n" + "=" * 60)
-    print("Expanding Queries and Searching")
-    print("=" * 60)
-
-    top_k = 100
-    results, skipped_queries, queries = search_queries_with_llm(searcher, topics, generator, top_k=top_k)
+    print_section("Expanding Queries and Searching")
+    results, skipped_queries, queries = search_queries_with_llm(
+        searcher, topics, generator, system_prompt, args.max_retries, top_k=TOP_K)
 
     print(f"\n✓ Search completed")
-    print(f"  Retrieved top-{top_k} documents for {len(results)} queries")
+    print(f"  Retrieved top-{TOP_K} documents for {len(results)} queries")
     print(f"  Skipped {len(skipped_queries)} queries")
     print("RESULTS")
     print(queries)
 
-    # Print skipped summary
     print_skipped_summary(len(topics), len(results), skipped_queries)
 
-    # Save skipped queries
+    skipped_file = None
     if len(skipped_queries) > 0:
-        print("\n" + "=" * 60)
-        print("Saving Skipped Queries")
-        print("=" * 60)
-
+        print_section("Saving Skipped Queries")
         skipped_file = results_dir / f"skipped_{run_name}.json"
         print(f"Saving skipped queries to {skipped_file}...")
-        save_skipped_queries(skipped_queries, skipped_file, run_name, timestamp.isoformat())
+        save_skipped_queries(skipped_queries, skipped_file, run_name, timestamp.isoformat(), args.max_retries)
         print(f"✓ Skipped queries saved")
 
-    # Save search results
-    print("\n" + "=" * 60)
-    print("Saving Search Results")
-    print("=" * 60)
-
-    trec_file = results_dir / f"{run_name}.trec"
-    print(f"Saving TREC results to {trec_file}...")
-    save_trec_results(results, trec_file, run_name)
-    print(f"✓ TREC results saved")
-
-    # Evaluate results
-    print("\n" + "=" * 60)
-    print("Evaluating Results")
-    print("=" * 60)
-
-    metrics = evaluate_results(results, qrels)
-
-    # Save evaluation results
-    print("\n" + "=" * 60)
-    print("Saving Evaluation Results")
-    print("=" * 60)
-
-    # JSON format
-    json_file = results_dir / f"eval_{run_name}.json"
-    print(f"Saving JSON to {json_file}...")
-    skipped_query_ids = [qid for qid, _, _ in skipped_queries]
-    save_evaluation_json(
-        metrics,
-        json_file,
-        run_name,
-        timestamp.isoformat(),
-        len(topics),
-        len(results),
-        len(skipped_queries),
-        skipped_query_ids,
-        {'k1': bm25_k1, 'b': bm25_b, 'top_k': top_k}
+    print_section("Saving and Evaluating Results")
+    files = evaluate_and_save(
+        results, qrels, results_dir, run_name, timestamp.isoformat(),
+        parameters={'bm25_k1': BM25_K1, 'bm25_b': BM25_B, 'top_k': TOP_K},
+        model=LLM_MODEL_NAME,
+        query_expansion=args.prompt,
+        max_retries=args.max_retries,
+        num_queries_total=len(topics),
+        num_queries_processed=len(results),
+        num_queries_skipped=len(skipped_queries),
+        skipped_queries=[qid for qid, _, _ in skipped_queries],
+        environment=run_meta(args),
     )
-    print(f"✓ JSON saved")
+    if skipped_file is not None:
+        files['skipped'] = skipped_file
 
-    # CSV format
-    csv_file = results_dir / f"eval_{run_name}.csv"
-    print(f"Saving CSV to {csv_file}...")
-    save_evaluation_csv(metrics, csv_file)
-    print(f"✓ CSV saved")
+    print_section("Files Saved")
+    for kind, path in files.items():
+        print(f"  {kind:7s}: {path}")
 
-    # Print summary
-    print_evaluation_summary(metrics)
+    print("\nOfficial evaluation (run from project root):")
+    print(f"  {trec_eval_command(files['trec'].relative_to(PROJECT_ROOT), QRELS_FILE.relative_to(PROJECT_ROOT))}")
 
-    # Final summary
-    print("\n" + "=" * 60)
-    print("Files Saved")
-    print("=" * 60)
-    print(f"  TREC results: {trec_file}")
-    print(f"  JSON eval:    {json_file}")
-    print(f"  CSV eval:     {csv_file}")
-    if len(skipped_queries) > 0:
-        print(f"  Skipped:      {skipped_file}")
-
-    print("\n" + "=" * 60)
-    print("GPT Query Expansion Run Complete!")
-    print("=" * 60)
-
+    print_section("GPT Query Expansion Run Complete!")
     return 0
 
 
