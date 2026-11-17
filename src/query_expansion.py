@@ -14,13 +14,13 @@ from typing import Dict, List, Optional
 from llm_backend import LLMBackend
 
 
-# Greedy decoding on every backend so Mac (ollama) and RTX (transformers) runs are comparable
-GREEDY_TEMPERATURE = 0.0
-# Covers reasoning + final output. Same value as the 2025 runs; greedy gpt-oss
-# sometimes loops in its reasoning and exhausts it (then the query is skipped).
+# Sampling at T=1.0, same as the 2025 RTX runs: gpt-oss-20b's generation_config
+# sets do_sample=true and transformers defaults temperature to 1.0.
+# Greedy (0.0) makes gpt-oss loop in its reasoning until max_new_tokens runs out.
+DEFAULT_TEMPERATURE = 1.0
+# Covers reasoning + final output. Same value as the 2025 runs.
 DEFAULT_MAX_NEW_TOKENS = 2048
-# Greedy decoding returns the same output for the same request, so many retries
-# only help with transient errors (e.g. a dropped connection).
+# With sampling each retry is a fresh draw, so retries do help with parse failures.
 DEFAULT_MAX_RETRIES = 3
 # Expansion records are fsync'ed every N queries
 FLUSH_EVERY = 20
@@ -84,7 +84,8 @@ def expand_query(
     system_prompt: str,
     prompt_name: str,
     max_retries: int = DEFAULT_MAX_RETRIES,
-    max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS
+    max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
+    temperature: float = DEFAULT_TEMPERATURE
 ) -> Expansion:
     """
     Expand query using LLM with retry mechanism.
@@ -97,6 +98,7 @@ def expand_query(
         prompt_name: Prompt name recorded with the result
         max_retries: Maximum number of attempts
         max_new_tokens: Generation budget (reasoning + output)
+        temperature: Sampling temperature (0 = greedy)
 
     Returns:
         Expansion (ok=False when every attempt failed)
@@ -108,7 +110,7 @@ def expand_query(
         try:
             result = backend.generate(
                 system_prompt, query_text,
-                temperature=GREEDY_TEMPERATURE, max_new_tokens=max_new_tokens)
+                temperature=temperature, max_new_tokens=max_new_tokens)
             reasoning_len = len(result.reasoning or "")
 
             word_list = parse_llm_output(result.text)

@@ -35,7 +35,7 @@ from qe_common import (
 )
 from qe_eval import evaluate_and_save, trec_eval_command
 from query_expansion import (
-    DEFAULT_MAX_NEW_TOKENS, DEFAULT_MAX_RETRIES, GREEDY_TEMPERATURE,
+    DEFAULT_MAX_NEW_TOKENS, DEFAULT_MAX_RETRIES, DEFAULT_TEMPERATURE,
     Expansion, ExpansionWriter, expand_query, load_expansions,
 )
 
@@ -53,7 +53,8 @@ def expand_all(
     prompt_name: str,
     writer: Optional[ExpansionWriter],
     max_retries: int,
-    max_new_tokens: int
+    max_new_tokens: int,
+    temperature: float
 ) -> Dict[str, Expansion]:
     """
     Expand every topic, reusing cached expansions and calling the LLM for the rest.
@@ -66,6 +67,7 @@ def expand_all(
         writer: Where new expansions are appended
         max_retries: Maximum LLM attempts per query
         max_new_tokens: LLM generation budget (reasoning + output)
+        temperature: Sampling temperature
 
     Returns:
         Dictionary mapping query_id to Expansion
@@ -78,7 +80,7 @@ def expand_all(
     for query_id, original_query in tqdm(pending.items(), desc="Expanding"):
         expansion = expand_query(
             query_id, original_query, backend, PROMPTS[prompt_name], prompt_name,
-            max_retries, max_new_tokens)
+            max_retries, max_new_tokens, temperature)
         writer.write(expansion)
         expansions[query_id] = expansion
 
@@ -213,6 +215,9 @@ def parse_args() -> argparse.Namespace:
         '--max-new-tokens', type=int, default=DEFAULT_MAX_NEW_TOKENS,
         help=f"LLM generation budget incl. reasoning (default: {DEFAULT_MAX_NEW_TOKENS})")
     parser.add_argument(
+        '--temperature', type=float, default=DEFAULT_TEMPERATURE,
+        help=f"Sampling temperature, 0 = greedy (default: {DEFAULT_TEMPERATURE}, as in the 2025 runs)")
+    parser.add_argument(
         '--expansions-in', type=Path, default=None,
         help="Reuse expansions from this JSONL; missing queries are expanded and appended to it")
     return parser.parse_args()
@@ -273,6 +278,7 @@ def main():
     print(f"Prompt: {prompt_name}")
     print(f"Max retries per query: {args.max_retries}")
     print(f"Max new tokens: {args.max_new_tokens}")
+    print(f"Temperature: {args.temperature}")
     print(f"Expansions: {expansions_file}")
 
     print_section("Initializing BM25 Searcher")
@@ -281,7 +287,8 @@ def main():
     print_section("Expanding Queries")
     with ExpansionWriter(expansions_file) as writer:
         expansions = expand_all(
-            topics, cached, backend, prompt_name, writer, args.max_retries, args.max_new_tokens)
+            topics, cached, backend, prompt_name, writer,
+            args.max_retries, args.max_new_tokens, args.temperature)
 
     print_section("Searching")
     results, skipped_queries = search_expanded_queries(searcher, expansions, top_k=TOP_K)
@@ -316,7 +323,7 @@ def main():
             **run_meta(args),
             **backend_info,
             'prompt': prompt_name,
-            'temperature': GREEDY_TEMPERATURE,
+            'temperature': args.temperature,
             'max_new_tokens': args.max_new_tokens,
             'max_retries': args.max_retries,
         },

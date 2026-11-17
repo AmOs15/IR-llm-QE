@@ -64,9 +64,9 @@ class OllamaBackend:
         self.client = OpenAI(base_url=f"{base_url}/v1", api_key="ollama")
 
     def generate(self, system: str, user: str, *, temperature: float, max_new_tokens: int) -> LLMResult:
-        # temperature must be explicit: Ollama's default is not 0, while the
-        # transformers backend decodes greedily. Leaving it out would silently
-        # switch between greedy and sampling when changing backends.
+        # temperature must be explicit: Ollama's default comes from each model's
+        # Modelfile (1 for gpt-oss:20b, 0.8 otherwise), transformers' from
+        # generation_config. Leaving it out lets the decoding drift silently.
         response = self.client.chat.completions.create(
             model=self.model,
             messages=[
@@ -201,10 +201,10 @@ def create_backend(requested: str = "auto") -> LLMBackend:
 # ==========================================
 # Self-check
 # ==========================================
-def probe(backend_name: str, prompt_name: str, query: str, max_new_tokens: int) -> int:
+def probe(backend_name: str, prompt_name: str, query: str, max_new_tokens: int, temperature: float) -> int:
     """Run one expansion and show what the backend returned and how it parses."""
     from prompt import PROMPTS
-    from query_expansion import GREEDY_TEMPERATURE, parse_llm_output
+    from query_expansion import parse_llm_output
 
     backend = create_backend(backend_name)
     print(f"describe : {backend.describe()}")
@@ -213,10 +213,10 @@ def probe(backend_name: str, prompt_name: str, query: str, max_new_tokens: int) 
 
     result = backend.generate(
         PROMPTS[prompt_name], query,
-        temperature=GREEDY_TEMPERATURE, max_new_tokens=max_new_tokens)
+        temperature=temperature, max_new_tokens=max_new_tokens)
     words = parse_llm_output(result.text)
 
-    print(f"truncated: {result.truncated}  (max_new_tokens={max_new_tokens})")
+    print(f"truncated: {result.truncated}  (max_new_tokens={max_new_tokens}, temperature={temperature})")
     print(f"reasoning: {'yes' if result.reasoning else 'no'} ({len(result.reasoning or '')} chars)")
     print(f"text     : {result.text[:500]}")
     print(f"parsed   : {words}")
@@ -230,12 +230,13 @@ def main() -> int:
     parser.add_argument('--prompt', default='cot_agr', help="Prompt name in prompt.PROMPTS")
     parser.add_argument('--query', default="日本テレビ系列『ZIP!』の初代の司会は誰ですか？")
     parser.add_argument('--max-new-tokens', type=int, default=2048)
+    parser.add_argument('--temperature', type=float, default=1.0)
     args = parser.parse_args()
 
     if not args.probe:
         print(f"Resolved backend: {resolve_backend_name(args.backend)}")
         return 0
-    return probe(args.backend, args.prompt, args.query, args.max_new_tokens)
+    return probe(args.backend, args.prompt, args.query, args.max_new_tokens, args.temperature)
 
 
 if __name__ == "__main__":
