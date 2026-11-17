@@ -9,12 +9,15 @@ Dataset details:
 - Corpus: 6,953,614 passages from Japanese Wikipedia
 - Dev queries: 860 queries
 - Dev qrels: 8,354 relevance judgments
+
+Usage:
+    uv run python src/01_download.py --skip-corpus   # topics / qrels only (prebuilt index)
+    uv run python src/01_download.py                 # also corpus (for 02_index.py)
 """
 
+import argparse
 import json
-import os
 from pathlib import Path
-from typing import Iterator
 
 import ir_datasets
 from tqdm import tqdm
@@ -185,8 +188,18 @@ def verify_dataset(doc_count: int, query_count: int, qrel_count: int) -> bool:
     return all_match
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument(
+        '--skip-corpus', action='store_true',
+        help="Skip the 6.9M-document corpus (enough when using the prebuilt index)")
+    return parser.parse_args()
+
+
 def main():
     """Main function to download MIRACL Japanese dataset."""
+    args = parse_args()
+
     print("=" * 60)
     print("MIRACL Japanese Dataset Downloader")
     print("=" * 60)
@@ -218,7 +231,12 @@ def main():
     print("\n" + "=" * 60)
     print("Step 1: Downloading Corpus")
     print("=" * 60)
-    doc_count = save_corpus(dataset, corpus_dir)
+    if args.skip_corpus:
+        # docs_count() reads dataset metadata only; docs_iter() is never called
+        doc_count = dataset.docs_count()
+        print(f"Skipped (--skip-corpus). Corpus size from metadata: {doc_count:,}")
+    else:
+        doc_count = save_corpus(dataset, corpus_dir)
 
     print("\n" + "=" * 60)
     print("Step 2: Downloading Topics (Queries)")
@@ -241,16 +259,19 @@ def main():
     print("Download Complete!")
     print("=" * 60)
     print(f"\nData saved to:")
-    print(f"  Corpus:  {corpus_dir / 'corpus.jsonl'}")
+    if not args.skip_corpus:
+        print(f"  Corpus:  {corpus_dir / 'corpus.jsonl'}")
     print(f"  Topics:  {topics_dir / 'topics.dev.tsv'}")
     print(f"  Qrels:   {qrels_dir / 'qrels.dev.tsv'}")
 
     if is_valid:
         print("\n✓ Dataset integrity verified")
         print("\nNext steps:")
-        print("  1. Create BM25 index: python src/02_index.py")
-        print("  2. Run searches: python src/03_search.py")
-        print("  3. Evaluate results: python src/04_evaluate.py")
+        if args.skip_corpus:
+            print("  1. Run baseline (prebuilt index): uv run python src/03_baseline.py")
+        else:
+            print("  1. Create BM25 index: uv run python src/02_index.py")
+            print("  2. Run baseline: uv run python src/03_baseline.py --index indexes/miracl-ja-bm25")
     else:
         print("\n⚠ Warning: Dataset counts don't match expected values")
         print("  This might indicate an incomplete download or dataset update")
