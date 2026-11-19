@@ -4,6 +4,7 @@ Evaluation metrics and TREC run output shared by the 03_* experiment scripts.
 
 import csv
 import json
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -261,9 +262,9 @@ def print_evaluation_summary(metrics: Dict[str, float]) -> None:
     print("  Use trec_eval -c for numbers over all judged queries.")
 
 
-def trec_eval_command(trec_file: Path, qrels_file: Path) -> str:
+def trec_eval_command(trec_file: Path, qrels_file: Path, cwd: Path) -> str:
     """
-    Shell command for Anserini's bundled trec_eval.
+    Shell command for Anserini's bundled trec_eval, with paths relative to cwd.
 
     -c averages over every query in qrels (missing queries count as 0),
     which is the correct denominator when some queries were skipped.
@@ -271,7 +272,7 @@ def trec_eval_command(trec_file: Path, qrels_file: Path) -> str:
     return (
         'JAR=$(ls .venv/lib/python3.*/site-packages/pyserini/resources/jars/*.jar | head -1) && '
         'java -cp "$JAR" trec_eval -c -m recall.10,100 -m ndcg_cut.10 '
-        f'{qrels_file} {trec_file}'
+        f'{os.path.relpath(qrels_file, cwd)} {os.path.relpath(trec_file, cwd)}'
     )
 
 

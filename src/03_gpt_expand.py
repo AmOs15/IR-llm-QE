@@ -244,7 +244,7 @@ def main():
     print("GPT-OSS-20B Query Expansion with BM25 Search")
     print("=" * 60)
 
-    results_dir = ensure_results_dir()
+    results_dir = ensure_results_dir(args.results_dir)
 
     print_section("Loading Data")
     topics, qrels = load_eval_data(args.limit)
@@ -337,7 +337,7 @@ def main():
         print(f"  {kind:10s}: {path}")
 
     print("\nOfficial evaluation (run from project root):")
-    print(f"  {trec_eval_command(files['trec'].relative_to(PROJECT_ROOT), QRELS_FILE.relative_to(PROJECT_ROOT))}")
+    print(f"  {trec_eval_command(files['trec'], QRELS_FILE, PROJECT_ROOT)}")
 
     print_section("GPT Query Expansion Run Complete!")
     return 0

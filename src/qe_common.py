@@ -214,19 +214,27 @@ def search_queries(
 # ==========================================
 # Run setup
 # ==========================================
-def ensure_results_dir(results_dir: Path = RESULTS_DIR) -> Path:
+def default_results_dir() -> Path:
+    """results/<YYYY-MM-DD>/ for today, so runs are grouped by date."""
+    return RESULTS_DIR / datetime.now().strftime("%Y-%m-%d")
+
+
+def ensure_results_dir(results_dir: Path = None) -> Path:
     """
-    Create the results directory up front.
+    Create the results directory up front (default: results/<today>/).
 
     Must be called before any expensive work so that the first write
     after a long run cannot fail with FileNotFoundError.
     """
+    if results_dir is None:
+        results_dir = default_results_dir()
+    results_dir = Path(results_dir).resolve()
     results_dir.mkdir(parents=True, exist_ok=True)
     return results_dir
 
 
 def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
-    """Add --index / --limit / --run-name to a parser."""
+    """Add --index / --limit / --run-name / --results-dir to a parser."""
     parser.add_argument(
         '--index', default=DEFAULT_INDEX,
         help=f"Prebuilt index name or local index path (default: {DEFAULT_INDEX})")
@@ -236,6 +244,9 @@ def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument(
         '--run-name', default=None,
         help="Override the run name (default: <prefix>_<timestamp>)")
+    parser.add_argument(
+        '--results-dir', type=Path, default=None,
+        help="Output directory (default: results/<YYYY-MM-DD>/)")
     return parser
 
 

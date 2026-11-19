@@ -37,7 +37,7 @@ def main():
     print("=" * 60)
 
     run_name, timestamp = make_run_name("baseline", args.run_name)
-    results_dir = ensure_results_dir()
+    results_dir = ensure_results_dir(args.results_dir)
 
     print(f"\nRun name: {run_name}")
     print(f"Timestamp: {timestamp.isoformat()}")
@@ -68,7 +68,7 @@ def main():
         print(f"  {kind:5s}: {path}")
 
     print("\nOfficial evaluation (run from project root):")
-    print(f"  {trec_eval_command(files['trec'].relative_to(PROJECT_ROOT), QRELS_FILE.relative_to(PROJECT_ROOT))}")
+    print(f"  {trec_eval_command(files['trec'], QRELS_FILE, PROJECT_ROOT)}")
 
     print_section("Baseline Run Complete!")
     return 0
