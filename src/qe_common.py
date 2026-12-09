@@ -27,8 +27,10 @@ LOCAL_INDEX_DIR = PROJECT_ROOT / "indexes" / "miracl-ja-bm25"
 # Pyserini prebuilt index (same contents as 02_index.py, plus docvectors / raw)
 DEFAULT_INDEX = "miracl-v1.0-ja"
 
-BM25_K1 = 1.2
-BM25_B = 0.75
+# Official MIRACL BM25 setting (R@100 0.8048 on ja dev). The 2025 runs used
+# Pyserini's defaults k1=1.2, b=0.75 (R@100 0.7501).
+BM25_K1 = 0.9
+BM25_B = 0.4
 TOP_K = 100
 
 

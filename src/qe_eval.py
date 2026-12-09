@@ -15,11 +15,13 @@ OFFICIAL_MIRACL_BM25_JA = {
     'ndcg_10': 0.3689,
 }
 
-# BM25 scores measured with our own index in 2025; all diffs are taken against this
+# BM25 (k1=0.9, b=0.4) measured with the prebuilt index (trec_eval -c, 860 queries);
+# all diffs are taken against this. Same values as the MIRACL paper.
+# The 2025 runs used k1=1.2, b=0.75: recall_10 0.4055, recall_100 0.7501, ndcg_10 0.2934.
 MEASURED_BASELINE = {
-    'recall_10': 0.4055,
-    'recall_100': 0.7501,
-    'ndcg_10': 0.2934,
+    'recall_10': 0.4928,
+    'recall_100': 0.8048,
+    'ndcg_10': 0.3689,
 }
 
 

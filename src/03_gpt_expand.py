@@ -16,7 +16,8 @@ Usage:
     uv run python src/03_gpt_expand.py --prompt cot_agr
     uv run python src/03_gpt_expand.py --prompt simple --limit 5 --backend ollama
     uv run python src/03_gpt_expand.py --expansions-in results/expansions_<run>.jsonl
-    uv run python src/03_gpt_expand.py --prompt cot_agr --backend ollama --seed 1 --k1 0.9 --b 0.4
+    uv run python src/03_gpt_expand.py --prompt cot_agr --backend ollama --seed 42
+    uv run python src/03_gpt_expand.py --prompt doc --backend ollama --seed 42   # passage (prompt D)
 
 Seeds (--seed): attempt k of every query uses seed*1000+k. Before generating,
 the model is unloaded from Ollama so the run starts from an empty prompt cache.
@@ -26,6 +27,7 @@ outputs (verified 2026-12-08, results/2026-12-08/README.md). A resumed run
 """
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -234,10 +236,10 @@ def parse_args() -> argparse.Namespace:
         help="Do not unload the model before generating (breaks run-level reproducibility)")
     parser.add_argument(
         '--k1', type=float, default=BM25_K1,
-        help=f"BM25 k1 (default: {BM25_K1}; the official MIRACL setting is 0.9)")
+        help=f"BM25 k1 (default: {BM25_K1}, the official MIRACL setting)")
     parser.add_argument(
         '--b', type=float, default=BM25_B,
-        help=f"BM25 b (default: {BM25_B}; the official MIRACL setting is 0.4)")
+        help=f"BM25 b (default: {BM25_B}, the official MIRACL setting)")
     parser.add_argument(
         '--expansions-in', type=Path, default=None,
         help="Reuse expansions from this JSONL; missing queries are expanded and appended to it")
@@ -356,6 +358,7 @@ def main():
             **run_meta(args),
             **backend_info,
             'prompt': prompt_name,
+            'prompt_sha256': hashlib.sha256(PROMPTS[prompt_name].encode('utf-8')).hexdigest()[:16],
             'temperature': args.temperature,
             'max_new_tokens': args.max_new_tokens,
             'max_retries': args.max_retries,
