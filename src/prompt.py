@@ -45,10 +45,6 @@ PROMPT_SIMPLE_TEMPLATE = f"""
 入力されたクエリを分析し、制約に従って検索に有用な拡張語のリストをJSON配列で出力してください。
 思考プロセスは出力せず、結果のJSONのみを返してください。
 </instruction>
-
-<input_query>
-{{input_query}}
-</input_query>
 """
 
 # ==========================================
@@ -75,10 +71,6 @@ Step 3. **Refine (精緻化)**: 検索ノイズになりそうな語を除外し
 まず `<thought>` タグの中で上記の3ステップの思考プロセスを日本語で行ってください。
 思考が終わったら、`<output>` タグの中に、最終的なJSON配列のみを出力してください。
 </instruction>
-
-<input_query>
-{{input_query}}
-</input_query>
 """
 
 # ==========================================
@@ -105,21 +97,37 @@ Step 3. **Refine (精緻化)**: 抽出した語が、検索意図から逸脱し
 まず `<thought>` タグの中で仮想解答の作成とキーワード抽出の思考プロセスを行ってください。
 思考が終わったら、`<output>` タグの中に、最終的なJSON配列のみを出力してください。
 </instruction>
-
-<input_query>
-{{input_query}}
-</input_query>
 """
 
 
 # ==========================================
 # --prompt で選択できるプロンプト
 # ==========================================
+# ==========================================
+# 4. 擬似文書型 (Query2doc 流)
+# 共通制約なしで、クエリに答える短い文書を書かせる。出力は JSON 配列ではなく本文。
+# 検索では元クエリを繰り返して連結する（05_decompose.py の rep5 が q×5 ⊕ 文書になる）。
+# ==========================================
+PROMPT_DOC_TEMPLATE = """
+<system_role>
+あなたは百科事典の執筆者です。
+</system_role>
+
+<instruction>
+ユーザーの質問に答える、百科事典の記事のような短い文章（200〜300文字程度）を日本語で書いてください。
+文章のみを出力し、前置き、見出し、箇条書き、Markdown は含めないでください。
+</instruction>
+"""
+
 PROMPTS = {
     'simple': PROMPT_SIMPLE_TEMPLATE,
     'cot_agr': PROMPT_COT_AGR_TEMPLATE,
     'cot_virtual': PROMPT_COT_VIRTUAL_ANSWER_TEMPLATE,
+    'doc': PROMPT_DOC_TEMPLATE,
 }
+
+# Prompts whose output is a passage, not a JSON array of words
+PASSAGE_PROMPTS = {'doc'}
 
 
 # 過去のプロンプト

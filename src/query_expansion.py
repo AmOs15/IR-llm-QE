@@ -7,11 +7,13 @@ Used by 03_gpt_expand.py. The LLM runtime itself lives in llm_backend.py.
 import json
 import os
 import re
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from llm_backend import LLMBackend
+from prompt import PASSAGE_PROMPTS
 
 
 # Sampling at T=1.0, same as the 2025 RTX runs: gpt-oss-20b's generation_config
@@ -28,6 +30,7 @@ FLUSH_EVERY = 20
 # seed a retry right after a failure sees the same prompt cache and repeats the
 # same output from the 2nd attempt on (verified 2026-12-08).
 SEED_STRIDE = 1000
+OUTPUT_TAG_RE = re.compile(r'<output>(.*?)</output>', re.DOTALL)
 
 
 def attempt_seed(seed: Optional[int], attempt: int) -> Optional[int]:
@@ -66,7 +69,12 @@ def parse_llm_output(llm_response: str) -> Optional[List[str]]:
         List of words if parsing succeeds, None otherwise
     """
     try:
-        # Try to find JSON array pattern
+        # cot_* prompts ask for the final array inside <output>...</output>; the
+        # <thought> part before it may contain arrays too, so parse only the last
+        # <output> block when there is one (D3). simple has no tags.
+        outputs = OUTPUT_TAG_RE.findall(llm_response)
+        if outputs:
+            llm_response = outputs[-1]
         match = re.search(r'\[.*?\]', llm_response, re.DOTALL)
         if not match:
             return None
@@ -82,6 +90,14 @@ def parse_llm_output(llm_response: str) -> Optional[List[str]]:
 
     except (json.JSONDecodeError, AttributeError):
         return None
+
+
+def parse_passage_output(llm_response: str) -> Optional[List[str]]:
+    """Parse a passage prompt's output (prompt D): the whole text is one element."""
+    outputs = OUTPUT_TAG_RE.findall(llm_response)
+    text = (outputs[-1] if outputs else llm_response).strip()
+    text = " ".join(text.split())
+    return [text] if text else None
 
 
 def compose_query(original: str, words: List[str]) -> str:
@@ -120,24 +136,29 @@ def expand_query(
     error_msg = "Max retries exceeded"
     reasoning_len = 0
     attempt_log: List[Dict[str, Any]] = []
+    passage = prompt_name in PASSAGE_PROMPTS
+    parse = parse_passage_output if passage else parse_llm_output
 
     for attempt in range(1, max_retries + 1):
         a_seed = attempt_seed(seed, attempt)
         log = {'attempt': attempt, 'seed': a_seed}
         attempt_log.append(log)
+        t0 = time.perf_counter()
         try:
             result = backend.generate(
                 system_prompt, query_text,
                 temperature=temperature, max_new_tokens=max_new_tokens, seed=a_seed)
             reasoning_len = len(result.reasoning or "")
             log.update(completion_tokens=result.completion_tokens, truncated=result.truncated,
-                       reasoning_len=reasoning_len)
+                       reasoning_len=reasoning_len, latency_s=round(time.perf_counter() - t0, 3),
+                       raw_output=result.raw)
 
-            word_list = parse_llm_output(result.text)
+            word_list = parse(result.text)
             if word_list is None:
-                reason = f"truncated at {max_new_tokens} tokens" if result.truncated else "no JSON array"
+                reason = (f"truncated at {max_new_tokens} tokens" if result.truncated
+                          else "empty output" if passage else "no JSON array")
                 error_msg = f"Failed to parse LLM output: {reason} (attempt {attempt}/{max_retries})"
-                log.update(status='parse_error', error=reason, raw_output=result.raw)
+                log.update(status='parse_error', error=reason)
                 continue
             log['status'] = 'ok'
 
@@ -158,7 +179,8 @@ def expand_query(
 
         except Exception as e:
             error_msg = f"LLM generation error: {str(e)} (attempt {attempt}/{max_retries})"
-            log.update(status='api_error', error=str(e)[:500])
+            log.update(status='api_error', error=str(e)[:500],
+                       latency_s=round(time.perf_counter() - t0, 3))
 
     return Expansion(
         query_id=query_id,
