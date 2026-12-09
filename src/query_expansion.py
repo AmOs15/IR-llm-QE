@@ -9,7 +9,7 @@ import os
 import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from llm_backend import LLMBackend
 
@@ -24,6 +24,15 @@ DEFAULT_MAX_NEW_TOKENS = 2048
 DEFAULT_MAX_RETRIES = 3
 # Expansion records are fsync'ed every N queries
 FLUSH_EVERY = 20
+# Each attempt gets its own seed: seed * SEED_STRIDE + attempt. With one fixed
+# seed a retry right after a failure sees the same prompt cache and repeats the
+# same output from the 2nd attempt on (verified 2026-12-08).
+SEED_STRIDE = 1000
+
+
+def attempt_seed(seed: Optional[int], attempt: int) -> Optional[int]:
+    """LLM seed for one attempt (None when the run has no seed)."""
+    return None if seed is None else seed * SEED_STRIDE + attempt
 
 
 @dataclass
@@ -39,6 +48,9 @@ class Expansion:
     reasoning_len: int
     backend: str
     prompt: str
+    # Added 2026-12-08; absent (None) in older JSONL files
+    seed: Optional[int] = None                         # run seed (attempt seeds derive from it)
+    attempt_log: Optional[List[Dict[str, Any]]] = None  # one entry per LLM attempt
 
 
 def parse_llm_output(llm_response: str) -> Optional[List[str]]:
@@ -85,7 +97,8 @@ def expand_query(
     prompt_name: str,
     max_retries: int = DEFAULT_MAX_RETRIES,
     max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
-    temperature: float = DEFAULT_TEMPERATURE
+    temperature: float = DEFAULT_TEMPERATURE,
+    seed: Optional[int] = None
 ) -> Expansion:
     """
     Expand query using LLM with retry mechanism.
@@ -99,25 +112,34 @@ def expand_query(
         max_retries: Maximum number of attempts
         max_new_tokens: Generation budget (reasoning + output)
         temperature: Sampling temperature (0 = greedy)
+        seed: Run seed; attempt k uses attempt_seed(seed, k). None = no seed
 
     Returns:
         Expansion (ok=False when every attempt failed)
     """
     error_msg = "Max retries exceeded"
     reasoning_len = 0
+    attempt_log: List[Dict[str, Any]] = []
 
     for attempt in range(1, max_retries + 1):
+        a_seed = attempt_seed(seed, attempt)
+        log = {'attempt': attempt, 'seed': a_seed}
+        attempt_log.append(log)
         try:
             result = backend.generate(
                 system_prompt, query_text,
-                temperature=temperature, max_new_tokens=max_new_tokens)
+                temperature=temperature, max_new_tokens=max_new_tokens, seed=a_seed)
             reasoning_len = len(result.reasoning or "")
+            log.update(completion_tokens=result.completion_tokens, truncated=result.truncated,
+                       reasoning_len=reasoning_len)
 
             word_list = parse_llm_output(result.text)
             if word_list is None:
                 reason = f"truncated at {max_new_tokens} tokens" if result.truncated else "no JSON array"
                 error_msg = f"Failed to parse LLM output: {reason} (attempt {attempt}/{max_retries})"
+                log.update(status='parse_error', error=reason, raw_output=result.raw)
                 continue
+            log['status'] = 'ok'
 
             return Expansion(
                 query_id=query_id,
@@ -130,10 +152,13 @@ def expand_query(
                 reasoning_len=reasoning_len,
                 backend=backend.name,
                 prompt=prompt_name,
+                seed=seed,
+                attempt_log=attempt_log,
             )
 
         except Exception as e:
             error_msg = f"LLM generation error: {str(e)} (attempt {attempt}/{max_retries})"
+            log.update(status='api_error', error=str(e)[:500])
 
     return Expansion(
         query_id=query_id,
@@ -146,6 +171,8 @@ def expand_query(
         reasoning_len=reasoning_len,
         backend=backend.name,
         prompt=prompt_name,
+        seed=seed,
+        attempt_log=attempt_log,
     )
 
 

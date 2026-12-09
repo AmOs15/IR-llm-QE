@@ -16,6 +16,13 @@ Usage:
     uv run python src/03_gpt_expand.py --prompt cot_agr
     uv run python src/03_gpt_expand.py --prompt simple --limit 5 --backend ollama
     uv run python src/03_gpt_expand.py --expansions-in results/expansions_<run>.jsonl
+    uv run python src/03_gpt_expand.py --prompt cot_agr --backend ollama --seed 1 --k1 0.9 --b 0.4
+
+Seeds (--seed): attempt k of every query uses seed*1000+k. Before generating,
+the model is unloaded from Ollama so the run starts from an empty prompt cache.
+With the same seed, a fresh load and the same query order, Ollama gives the same
+outputs (verified 2026-12-08, results/2026-12-08/README.md). A resumed run
+(--expansions-in with missing queries) does not reproduce a run from scratch.
 """
 
 import argparse
@@ -54,7 +61,8 @@ def expand_all(
     writer: Optional[ExpansionWriter],
     max_retries: int,
     max_new_tokens: int,
-    temperature: float
+    temperature: float,
+    seed: Optional[int] = None
 ) -> Dict[str, Expansion]:
     """
     Expand every topic, reusing cached expansions and calling the LLM for the rest.
@@ -68,6 +76,7 @@ def expand_all(
         max_retries: Maximum LLM attempts per query
         max_new_tokens: LLM generation budget (reasoning + output)
         temperature: Sampling temperature
+        seed: Run seed passed to expand_query (None = no seed)
 
     Returns:
         Dictionary mapping query_id to Expansion
@@ -80,7 +89,7 @@ def expand_all(
     for query_id, original_query in tqdm(pending.items(), desc="Expanding"):
         expansion = expand_query(
             query_id, original_query, backend, PROMPTS[prompt_name], prompt_name,
-            max_retries, max_new_tokens, temperature)
+            max_retries, max_new_tokens, temperature, seed)
         writer.write(expansion)
         expansions[query_id] = expansion
 
@@ -218,6 +227,18 @@ def parse_args() -> argparse.Namespace:
         '--temperature', type=float, default=DEFAULT_TEMPERATURE,
         help=f"Sampling temperature, 0 = greedy (default: {DEFAULT_TEMPERATURE}, as in the 2025 runs)")
     parser.add_argument(
+        '--seed', type=int, default=None,
+        help="Run seed; attempt k uses seed*1000+k (default: none, as in the 11/19 run)")
+    parser.add_argument(
+        '--no-unload', action='store_true',
+        help="Do not unload the model before generating (breaks run-level reproducibility)")
+    parser.add_argument(
+        '--k1', type=float, default=BM25_K1,
+        help=f"BM25 k1 (default: {BM25_K1}; the official MIRACL setting is 0.9)")
+    parser.add_argument(
+        '--b', type=float, default=BM25_B,
+        help=f"BM25 b (default: {BM25_B}; the official MIRACL setting is 0.4)")
+    parser.add_argument(
         '--expansions-in', type=Path, default=None,
         help="Reuse expansions from this JSONL; missing queries are expanded and appended to it")
     return parser.parse_args()
@@ -269,7 +290,8 @@ def main():
         backend_info = {'backend': backend_name, 'model': None, 'replayed': True}
         print(f"All queries are cached: replaying without the LLM (backend: {backend_name})")
 
-    run_name, timestamp = make_run_name(f"gpt_expand_{prompt_name}_{backend_name}", args.run_name)
+    seed_tag = "" if args.seed is None else f"_seed{args.seed}"
+    run_name, timestamp = make_run_name(f"gpt_expand_{prompt_name}_{backend_name}{seed_tag}", args.run_name)
     expansions_file = args.expansions_in or results_dir / f"expansions_{run_name}.jsonl"
 
     print(f"\nRun name: {run_name}")
@@ -279,16 +301,27 @@ def main():
     print(f"Max retries per query: {args.max_retries}")
     print(f"Max new tokens: {args.max_new_tokens}")
     print(f"Temperature: {args.temperature}")
+    print(f"Seed: {args.seed}")
+    print(f"BM25: k1={args.k1}, b={args.b}")
     print(f"Expansions: {expansions_file}")
 
     print_section("Initializing BM25 Searcher")
-    searcher = open_searcher(args.index)
+    searcher = open_searcher(args.index, k1=args.k1, b=args.b)
+
+    if needs_llm:
+        if cached and args.seed is not None:
+            print("⚠ Resuming a seeded run: the new outputs will differ from a run from scratch")
+        if args.no_unload:
+            print("⚠ --no-unload: the prompt cache keeps earlier requests; outputs are not reproducible")
+        else:
+            print_section("Reloading the Model")
+            backend.unload()
 
     print_section("Expanding Queries")
     with ExpansionWriter(expansions_file) as writer:
         expansions = expand_all(
             topics, cached, backend, prompt_name, writer,
-            args.max_retries, args.max_new_tokens, args.temperature)
+            args.max_retries, args.max_new_tokens, args.temperature, args.seed)
 
     print_section("Searching")
     results, skipped_queries = search_expanded_queries(searcher, expansions, top_k=TOP_K)
@@ -310,7 +343,7 @@ def main():
     print_section("Saving and Evaluating Results")
     files = evaluate_and_save(
         results, qrels, results_dir, run_name, timestamp.isoformat(),
-        parameters={'bm25_k1': BM25_K1, 'bm25_b': BM25_B, 'top_k': TOP_K},
+        parameters={'bm25_k1': args.k1, 'bm25_b': args.b, 'top_k': TOP_K},
         model=backend_info.get('model'),
         query_expansion=prompt_name,
         max_retries=args.max_retries,
@@ -326,6 +359,10 @@ def main():
             'temperature': args.temperature,
             'max_new_tokens': args.max_new_tokens,
             'max_retries': args.max_retries,
+            'seed': args.seed,
+            'attempt_seed_rule': None if args.seed is None else 'seed*1000+attempt',
+            'unloaded_before_generation': bool(needs_llm and not args.no_unload),
+            'resumed': bool(needs_llm and cached),
         },
     )
     files['expansions'] = expansions_file

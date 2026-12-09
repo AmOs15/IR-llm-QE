@@ -39,15 +39,19 @@ class LLMResult:
     reasoning: Optional[str]  # CoT, when the backend returns it separately
     raw: str                  # Raw text returned by the backend
     truncated: bool = False   # Hit max_new_tokens (reasoning counts toward the budget)
+    completion_tokens: Optional[int] = None  # Output tokens incl. reasoning, when reported
 
 
 class LLMBackend(Protocol):
     name: str
     model: str
 
-    def generate(self, system: str, user: str, *, temperature: float, max_new_tokens: int) -> LLMResult: ...
+    def generate(self, system: str, user: str, *, temperature: float, max_new_tokens: int,
+                 seed: Optional[int] = None) -> LLMResult: ...
 
     def describe(self) -> dict: ...
+
+    def unload(self) -> None: ...
 
 
 # ==========================================
@@ -63,10 +67,19 @@ class OllamaBackend:
         self.base_url = base_url
         self.client = OpenAI(base_url=f"{base_url}/v1", api_key="ollama")
 
-    def generate(self, system: str, user: str, *, temperature: float, max_new_tokens: int) -> LLMResult:
+    def generate(self, system: str, user: str, *, temperature: float, max_new_tokens: int,
+                 seed: Optional[int] = None) -> LLMResult:
         # temperature must be explicit: Ollama's default comes from each model's
         # Modelfile (1 for gpt-oss:20b, 0.8 otherwise), transformers' from
         # generation_config. Leaving it out lets the decoding drift silently.
+        #
+        # seed: Ollama's output depends on the seed AND on what is left in its
+        # prompt KV cache from earlier requests (verified 2026-12-08, see
+        # results/2026-12-08/README.md). A seed reproduces a run only when the
+        # model is freshly loaded and the same requests are sent in the same order.
+        kwargs = {}
+        if seed is not None:
+            kwargs["seed"] = seed
         response = self.client.chat.completions.create(
             model=self.model,
             messages=[
@@ -75,17 +88,41 @@ class OllamaBackend:
             ],
             temperature=temperature,
             max_tokens=max_new_tokens,
+            **kwargs,
         )
         choice = response.choices[0]
         # Ollama puts the final channel in content and the CoT in message.reasoning
         content = choice.message.content or ""
         reasoning = getattr(choice.message, "reasoning", None)
+        usage = getattr(response, "usage", None)
         return LLMResult(
             text=content.strip(), reasoning=reasoning, raw=content,
-            truncated=choice.finish_reason == "length")
+            truncated=choice.finish_reason == "length",
+            completion_tokens=getattr(usage, "completion_tokens", None))
 
     def describe(self) -> dict:
         return {"backend": self.name, "model": self.model, "base_url": self.base_url}
+
+    def unload(self) -> None:
+        """
+        Unload the model from Ollama so the next request starts from an empty
+        KV cache (same effect as `ollama stop <model>`), and wait until it is gone.
+        """
+        import time
+        body = json.dumps({"model": self.model, "keep_alive": 0}).encode()
+        req = urllib.request.Request(
+            f"{self.base_url}/api/generate", data=body,
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            resp.read()
+        for _ in range(60):
+            with urllib.request.urlopen(f"{self.base_url}/api/ps", timeout=5) as resp:
+                loaded = [m.get("name") for m in json.load(resp).get("models", [])]
+            if self.model not in loaded:
+                print(f"✓ Unloaded {self.model} from Ollama (next request loads it fresh)")
+                return
+            time.sleep(1)
+        raise SystemExit(f"✗ {self.model} is still loaded in Ollama after 60 s")
 
 
 # ==========================================
@@ -112,7 +149,11 @@ class TransformersBackend:
             device_map="auto",
         )
 
-    def generate(self, system: str, user: str, *, temperature: float, max_new_tokens: int) -> LLMResult:
+    def generate(self, system: str, user: str, *, temperature: float, max_new_tokens: int,
+                 seed: Optional[int] = None) -> LLMResult:
+        if seed is not None:
+            from transformers import set_seed
+            set_seed(seed)
         kwargs = {"max_new_tokens": max_new_tokens, "do_sample": temperature > 0}
         if temperature > 0:
             # Passing temperature with do_sample=False triggers a warning
@@ -137,6 +178,9 @@ class TransformersBackend:
 
     def describe(self) -> dict:
         return {"backend": self.name, "model": self.model}
+
+    def unload(self) -> None:
+        """Nothing to unload: the pipeline lives in this process."""
 
 
 # ==========================================
