@@ -198,6 +198,12 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def project_relative(path) -> str:
+    """Path relative to the repo, or absolute when it lives elsewhere (e.g. copied from RTX)."""
+    resolved = Path(path).resolve()
+    return str(resolved.relative_to(PROJECT_ROOT)) if resolved.is_relative_to(PROJECT_ROOT) else str(resolved)
+
+
 def main():
     args = parse_args()
     run_name, timestamp = make_run_name("decompose", args.run_name)
@@ -209,8 +215,16 @@ def main():
     topics, qrels = load_eval_data(args.limit)
     ledger = {}
     with open(args.expansions, encoding='utf-8') as f:
-        for line in f:
-            rec = json.loads(line)
+        for line_no, line in enumerate(f, start=1):
+            if not line.strip():
+                continue
+            # A crashed 03_gpt_expand run leaves a truncated last line; skip it
+            # like query_expansion.load_expansions does (later lines win)
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError as e:
+                print(f"⚠ Ignoring malformed line {line_no} in {args.expansions}: {e}")
+                continue
             ledger[rec['query_id']] = rec
     qids = list(topics)
     missing = [q for q in qids if q not in ledger or not ledger[q].get('ok')]
@@ -225,6 +239,21 @@ def main():
     jreader = searcher.object.reader
 
     df_cache: Dict[str, int] = {}
+    gold_docs_total = 0
+    gold_docs_without_vector = 0
+
+    def doc_vocab(docid: str) -> set:
+        """Terms of one document; counts documents the index has no vector for."""
+        nonlocal gold_docs_total, gold_docs_without_vector
+        gold_docs_total += 1
+        try:
+            vec = reader.get_document_vector(docid)
+        except Exception:
+            vec = None
+        if not vec:
+            gold_docs_without_vector += 1
+            return set()
+        return set(vec)
 
     def doc_freq(token: str) -> int:
         if token not in df_cache:
@@ -249,7 +278,7 @@ def main():
         gold_ids = [d for d, r in qrels.get(qid, {}).items() if r > 0]
         gold_vocab = set()
         for d in gold_ids:
-            gold_vocab.update((reader.get_document_vector(d) or {}).keys())
+            gold_vocab.update(doc_vocab(d))
 
         dup = Counter({t: c for t, c in e.items() if t in q})
         new = Counter({t: c for t, c in e.items() if t not in q})
@@ -297,6 +326,14 @@ def main():
             })
     print(f"✓ {len(token_rows)} (query, token) rows in {time.time() - t0:.1f}s; "
           f"concat mismatches: {concat_mismatch}")
+    # Without document vectors every new token silently counts as non-gold,
+    # which would make the new_gold / new_nongold split meaningless
+    if gold_docs_total and gold_docs_without_vector == gold_docs_total:
+        raise SystemExit(f"✗ No document vectors for any of the {gold_docs_total} gold passages: "
+                         f"build the index with --storeDocvectors ({args.index})")
+    if gold_docs_without_vector:
+        print(f"⚠ {gold_docs_without_vector}/{gold_docs_total} gold passages have no document vector "
+              f"(treated as empty vocabulary)")
 
     print_section(f"Searching (depth {args.depth})")
     cond_names = list(next(iter(conditions.values())).keys())
@@ -350,7 +387,8 @@ def main():
     }
 
     # Share of query weight on original-query tokens (q + dup) in the full run, by quintile
-    orig_share = np.array([(m['q'] + m['dup']) / (m['q'] + m['dup'] + m['new_gold'] + m['new_nongold'])
+    # A query with no tokens at all has no expansion weight either: share 1.0
+    orig_share = np.array([(m['q'] + m['dup']) / total if (total := sum(m.values())) else 1.0
                            for m in (mass[q] for q in qids)])
     edges = np.quantile(orig_share, [0, .2, .4, .6, .8, 1])
     by_orig_share = []
@@ -358,7 +396,9 @@ def main():
         mask = (orig_share >= edges[i]) & ((orig_share < edges[i + 1]) if i < 4 else (orig_share <= edges[i + 1]))
         by_orig_share.append({
             'lo': float(edges[i]), 'hi': float(edges[i + 1]), 'n': int(mask.sum()),
-            'diff': float(diff_full[mask].mean()),
+            # Tied quantile edges (many queries at share 1.0) leave a bin empty:
+            # null, not NaN, so the summary stays valid JSON
+            'diff': float(diff_full[mask].mean()) if mask.any() else None,
             'wins': int(np.sum(diff_full[mask] > 1e-9)), 'losses': int(np.sum(diff_full[mask] < -1e-9)),
         })
     mean_orig_share = {}
@@ -399,9 +439,10 @@ def main():
         'parameters': {'bm25_k1': args.k1, 'bm25_b': args.b, 'depth': args.depth,
                        'repeats': args.repeats, 'rrf_k': args.rrf_k,
                        'bootstrap': args.bootstrap, 'seed': args.seed,
-                       'expansions': str(Path(args.expansions).resolve().relative_to(PROJECT_ROOT))},
+                       'expansions': project_relative(args.expansions)},
         'num_queries': len(qids),
         'num_docs': num_docs,
+        'gold_docs_without_vector': gold_docs_without_vector,
         'concat_mismatch': concat_mismatch,
         'environment': run_meta(args),
         'vs_bm25': summary,

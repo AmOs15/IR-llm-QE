@@ -55,6 +55,11 @@ DEFAULT_PROMPT = 'cot_agr'
 # ==========================================
 # Phase 1: expansion (LLM)
 # ==========================================
+def needs_generation(qid: str, cached: Dict[str, Expansion], retry_failed: bool) -> bool:
+    """A topic goes to the LLM when it is not cached, or failed and --retry-failed is set."""
+    return qid not in cached or (retry_failed and not cached[qid].ok)
+
+
 def expand_all(
     topics: Dict[str, str],
     cached: Dict[str, Expansion],
@@ -64,7 +69,8 @@ def expand_all(
     max_retries: int,
     max_new_tokens: int,
     temperature: float,
-    seed: Optional[int] = None
+    seed: Optional[int] = None,
+    retry_failed: bool = False
 ) -> Dict[str, Expansion]:
     """
     Expand every topic, reusing cached expansions and calling the LLM for the rest.
@@ -79,12 +85,13 @@ def expand_all(
         max_new_tokens: LLM generation budget (reasoning + output)
         temperature: Sampling temperature
         seed: Run seed passed to expand_query (None = no seed)
+        retry_failed: Also send cached records with ok=False back to the LLM
 
     Returns:
         Dictionary mapping query_id to Expansion
     """
-    expansions = {qid: cached[qid] for qid in topics if qid in cached}
-    pending = {qid: q for qid, q in topics.items() if qid not in cached}
+    pending = {qid: q for qid, q in topics.items() if needs_generation(qid, cached, retry_failed)}
+    expansions = {qid: cached[qid] for qid in topics if qid in cached and qid not in pending}
 
     print(f"\nReusing {len(expansions)} cached expansions, expanding {len(pending)} with the LLM...")
 
@@ -232,6 +239,10 @@ def parse_args() -> argparse.Namespace:
         '--seed', type=int, default=None,
         help="Run seed; attempt k uses seed*1000+k (default: none, as in the 11/19 run)")
     parser.add_argument(
+        '--retry-failed', action='store_true',
+        help="With --expansions-in, also regenerate cached queries that failed every attempt "
+             "(e.g. after Ollama went down mid-run). Off by default so a finished ledger replays as is")
+    parser.add_argument(
         '--no-unload', action='store_true',
         help="Do not unload the model before generating (breaks run-level reproducibility)")
     parser.add_argument(
@@ -259,6 +270,19 @@ def resolve_prompt(requested: Optional[str], cached: Dict[str, Expansion]) -> st
     return requested or DEFAULT_PROMPT
 
 
+def resolve_seed(requested: Optional[int], cached: Dict[str, Expansion]) -> Optional[int]:
+    """Pick the run seed, refusing to mix seeds within one expansions file."""
+    if not cached:
+        return requested
+    cached_seeds = {e.seed for e in cached.values()}
+    if len(cached_seeds) > 1:
+        raise SystemExit(f"✗ --expansions-in mixes seeds: {sorted(cached_seeds, key=str)}")
+    (cached_seed,) = cached_seeds
+    if requested is not None and requested != cached_seed:
+        raise SystemExit(f"✗ --seed {requested} does not match --expansions-in (seed {cached_seed})")
+    return cached_seed
+
+
 def main():
     """Main function to run LLM-based query expansion, search, and evaluation."""
     args = parse_args()
@@ -277,7 +301,9 @@ def main():
         cached = load_expansions(args.expansions_in)
         print(f"✓ Loaded {len(cached)} expansions from {args.expansions_in}")
     prompt_name = resolve_prompt(args.prompt, cached)
-    needs_llm = any(qid not in cached for qid in topics)
+    # The ledger's seed wins: replays and resumes are named and recorded with it
+    seed = resolve_seed(args.seed, cached)
+    needs_llm = any(needs_generation(qid, cached, args.retry_failed) for qid in topics)
 
     # Resolve the backend first: it is part of the run name
     print_section("Initializing LLM")
@@ -292,7 +318,7 @@ def main():
         backend_info = {'backend': backend_name, 'model': None, 'replayed': True}
         print(f"All queries are cached: replaying without the LLM (backend: {backend_name})")
 
-    seed_tag = "" if args.seed is None else f"_seed{args.seed}"
+    seed_tag = "" if seed is None else f"_seed{seed}"
     run_name, timestamp = make_run_name(f"gpt_expand_{prompt_name}_{backend_name}{seed_tag}", args.run_name)
     expansions_file = args.expansions_in or results_dir / f"expansions_{run_name}.jsonl"
 
@@ -303,7 +329,7 @@ def main():
     print(f"Max retries per query: {args.max_retries}")
     print(f"Max new tokens: {args.max_new_tokens}")
     print(f"Temperature: {args.temperature}")
-    print(f"Seed: {args.seed}")
+    print(f"Seed: {seed}")
     print(f"BM25: k1={args.k1}, b={args.b}")
     print(f"Expansions: {expansions_file}")
 
@@ -311,7 +337,7 @@ def main():
     searcher = open_searcher(args.index, k1=args.k1, b=args.b)
 
     if needs_llm:
-        if cached and args.seed is not None:
+        if cached and seed is not None:
             print("⚠ Resuming a seeded run: the new outputs will differ from a run from scratch")
         if args.no_unload:
             print("⚠ --no-unload: the prompt cache keeps earlier requests; outputs are not reproducible")
@@ -323,7 +349,7 @@ def main():
     with ExpansionWriter(expansions_file) as writer:
         expansions = expand_all(
             topics, cached, backend, prompt_name, writer,
-            args.max_retries, args.max_new_tokens, args.temperature, args.seed)
+            args.max_retries, args.max_new_tokens, args.temperature, seed, args.retry_failed)
 
     print_section("Searching")
     results, skipped_queries = search_expanded_queries(searcher, expansions, top_k=TOP_K)
@@ -348,7 +374,7 @@ def main():
         parameters={'bm25_k1': args.k1, 'bm25_b': args.b, 'top_k': TOP_K},
         model=backend_info.get('model'),
         query_expansion=prompt_name,
-        max_retries=args.max_retries,
+        max_retries=args.max_retries if needs_llm else None,
         num_queries_total=len(topics),
         num_queries_processed=len(results),
         num_queries_skipped=len(skipped_queries),
@@ -358,12 +384,17 @@ def main():
             **run_meta(args),
             **backend_info,
             'prompt': prompt_name,
-            'prompt_sha256': hashlib.sha256(PROMPTS[prompt_name].encode('utf-8')).hexdigest()[:16],
-            'temperature': args.temperature,
-            'max_new_tokens': args.max_new_tokens,
-            'max_retries': args.max_retries,
-            'seed': args.seed,
-            'attempt_seed_rule': None if args.seed is None else 'seed*1000+attempt',
+            # On a replay the ledger does not record these, and today's CLI values
+            # and prompt text may differ from the ones that produced it: leave them null
+            **({'prompt_sha256': hashlib.sha256(PROMPTS[prompt_name].encode('utf-8')).hexdigest()[:16],
+                'temperature': args.temperature,
+                'max_new_tokens': args.max_new_tokens,
+                'max_retries': args.max_retries}
+               if needs_llm else
+               {'prompt_sha256': None, 'temperature': None, 'max_new_tokens': None, 'max_retries': None}),
+            'seed': seed,
+            'attempt_seed_rule': None if seed is None else 'seed*1000+attempt',
+            'retry_failed': bool(needs_llm and args.retry_failed),
             'unloaded_before_generation': bool(needs_llm and not args.no_unload),
             'resumed': bool(needs_llm and cached),
         },

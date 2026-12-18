@@ -3,7 +3,8 @@
 BM25 Index Builder for MIRACL Japanese Corpus
 
 Creates a Lucene-based BM25 index using Pyserini for the MIRACL Japanese corpus.
-The index uses Japanese language analyzer and standard BM25 parameters (k1=1.2, b=0.75).
+The index uses the Japanese language analyzer. BM25 parameters are not stored in the
+index: they are set at search time (qe_common.BM25_K1/BM25_B, the official k1=0.9, b=0.4).
 
 Requirements:
 - Java JDK 21+ must be installed and JAVA_HOME must be set
@@ -419,9 +420,10 @@ def main():
     print("\nYou can now:")
     print("  1. Run baseline search and evaluation: uv run python src/03_baseline.py --index indexes/miracl-ja-bm25")
 
-    print("\nBM25 Parameters:")
-    print("  k1 = 1.2 (term frequency saturation)")
-    print("  b  = 0.75 (document length normalization)")
+    from qe_common import BM25_B, BM25_K1  # lazy: pulls in pyserini / the JVM
+    print("\nBM25 parameters are applied at search time, not stored in the index:")
+    print(f"  k1 = {BM25_K1} (term frequency saturation)")
+    print(f"  b  = {BM25_B} (document length normalization)")
 
     return 0
 
