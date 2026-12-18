@@ -24,160 +24,42 @@ Conditions (q = original query tokens, e = expansion tokens):
     anchor        bm25 top-depth reranked by full score (I3)
     oracle_*      per-query best of runs        (I4, analysis only)
 
+With --expansion-source answer, e is prompt C's fields.answer (a pseudo
+document) instead of the keywords, so rep{n} becomes q×n ⊕ answer (Query2doc).
+Queries whose answer is missing or empty are searched with q only and counted
+in the summary's expansion_status.
+
 Usage:
     uv run python src/05_decompose.py --expansions results/<date>/expansions_<run>.jsonl
     uv run python src/05_decompose.py --expansions <ledger> --limit 30   # smoke test
-    uv run python src/05_decompose.py --dataset jagovfaqs --expansions <ledger>
+    uv run python src/05_decompose.py --dataset jagovfaqs-test --expansions <ledger>
+    uv run python src/05_decompose.py --expansions <prompt C ledger> --expansion-source answer
 """
 
 import argparse
 import csv
-import gzip
 import json
-import math
-import re
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List
 
 import numpy as np
-from pyserini.analysis import Analyzer, get_lucene_analyzer
-from pyserini.index.lucene import LuceneIndexReader
-from pyserini.pyclass import autoclass
-from pyserini.search.lucene import querybuilder
 from tqdm import tqdm
 
-from query_expansion import load_meta
 from qe_common import (
-    BM25_B, BM25_K1, PROJECT_ROOT,
+    BM25_B, BM25_K1,
     add_common_args, dataset_tag, ensure_results_dir, eval_data_from_args, make_run_name,
     open_searcher, print_section, resolve_common_args, run_meta,
 )
-
-JTerm = autoclass('org.apache.lucene.index.Term')
-JTermQuery = autoclass('org.apache.lucene.search.TermQuery')
-JBoostQuery = autoclass('org.apache.lucene.search.BoostQuery')
-JTermInSetQuery = autoclass('org.apache.lucene.search.TermInSetQuery')
-JBytesRef = autoclass('org.apache.lucene.util.BytesRef')
-JString = autoclass('java.lang.String')
-JArrayList = autoclass('java.util.ArrayList')
-
-SHOULD = querybuilder.JBooleanClauseOccur.should.value
-FILTER = querybuilder.JBooleanClauseOccur.filter.value
-
-DF_BINS = [(0, 100), (100, 1_000), (1_000, 10_000), (10_000, 100_000), (100_000, None)]
-METRICS = ['recall_10', 'recall_100', 'recall_1000', 'ndcg_10']
-
-Run = Dict[str, List[Tuple[str, float]]]
-
-
-# ==========================================
-# Queries
-# ==========================================
-def bow_query(counts: Counter, field: str = 'contents'):
-    """Per-token TermQuery boosted by count, OR'ed together (Anserini's bag of words)."""
-    builder = querybuilder.get_boolean_query_builder()
-    for token, count in counts.items():
-        builder.add(JBoostQuery(JTermQuery(JTerm(field, token)), float(count)), SHOULD)
-    return builder.build()
-
-
-def anchored_query(counts: Counter, docids: List[str]):
-    """bow_query restricted to a fixed candidate set (filter clauses do not score)."""
-    ids = JArrayList()
-    for docid in docids:
-        ids.add(JBytesRef(JString(docid)))
-    builder = querybuilder.get_boolean_query_builder()
-    builder.add(JTermInSetQuery('id', ids), FILTER)
-    for token, count in counts.items():
-        builder.add(JBoostQuery(JTermQuery(JTerm('contents', token)), float(count)), SHOULD)
-    return builder.build()
-
-
-def search(searcher, query, depth: int) -> List[Tuple[str, float]]:
-    if query is None:
-        return []
-    return [(hit.docid, hit.score) for hit in searcher.search(query, k=depth)]
-
-
-def rrf(runs: List[List[Tuple[str, float]]], k: int, depth: int) -> List[Tuple[str, float]]:
-    scores: Dict[str, float] = {}
-    for run in runs:
-        for rank, (docid, _) in enumerate(run, start=1):
-            scores[docid] = scores.get(docid, 0.0) + 1.0 / (k + rank)
-    return sorted(scores.items(), key=lambda x: (-x[1], x[0]))[:depth]
-
-
-# ==========================================
-# Token ledger (E2(a))
-# ==========================================
-def char_type(token: str) -> str:
-    if re.fullmatch(r'[ぁ-ゟ]+', token):
-        return 'hiragana'
-    if re.fullmatch(r'[゠-ヿｦ-ﾟ]+', token):
-        return 'katakana'
-    if re.fullmatch(r'[一-鿿々]+', token):
-        return 'kanji'
-    if re.fullmatch(r'[a-z]+', token):
-        return 'latin'
-    if re.fullmatch(r'[0-9０-９]+', token):
-        return 'digit'
-    return 'mixed'
-
-
-def df_bin(df: int) -> str:
-    for lo, hi in DF_BINS:
-        if hi is None or df < hi:
-            return f"{lo}-{hi - 1}" if hi else f"{lo}+"
-    return '?'
-
-
-# ==========================================
-# Evaluation
-# ==========================================
-def per_query_metrics(run: Run, qrels: Dict[str, Dict[str, int]], qids: List[str]) -> Dict[str, np.ndarray]:
-    """Per-query metrics over all qids (missing run = 0, as trec_eval -c)."""
-    out = {m: np.zeros(len(qids)) for m in METRICS}
-    for i, qid in enumerate(qids):
-        rel = {d: r for d, r in qrels.get(qid, {}).items() if r > 0}
-        if not rel:
-            continue
-        docs = [d for d, _ in run.get(qid, [])]
-        for k in (10, 100, 1000):
-            out[f'recall_{k}'][i] = len(rel.keys() & set(docs[:k])) / len(rel)
-        dcg = sum(rel.get(d, 0) / math.log2(r + 1) for r, d in enumerate(docs[:10], start=1))
-        ideal = sorted(rel.values(), reverse=True)[:10]
-        idcg = sum(g / math.log2(r + 1) for r, g in enumerate(ideal, start=1))
-        out['ndcg_10'][i] = dcg / idcg
-    return out
-
-
-def paired_stats(base: np.ndarray, sys_: np.ndarray, rng: np.random.Generator, n_boot: int) -> Dict[str, float]:
-    diff = sys_ - base
-    n = len(diff)
-    boots = diff[rng.integers(0, n, size=(n_boot, n))].mean(axis=1)
-    flips = rng.choice([-1.0, 1.0], size=(n_boot * 5, n))
-    perm = np.abs((flips * diff).mean(axis=1))
-    return {
-        'mean': float(sys_.mean()),
-        'diff': float(diff.mean()),
-        'ci_lo': float(np.percentile(boots, 2.5)),
-        'ci_hi': float(np.percentile(boots, 97.5)),
-        'p_perm': float((np.sum(perm >= abs(diff.mean()) - 1e-12) + 1) / (len(perm) + 1)),
-        'wins': int(np.sum(diff > 1e-9)),
-        'ties': int(np.sum(np.abs(diff) <= 1e-9)),
-        'losses': int(np.sum(diff < -1e-9)),
-        'mean_loss': float(np.maximum(0.0, -diff).mean()),
-        'dropouts': int(np.sum((base > 0) & (sys_ == 0))),
-    }
-
-
-def write_trec_gz(run: Run, path: Path, name: str) -> None:
-    with gzip.open(path, 'wt', encoding='utf-8') as f:
-        for qid in sorted(run):
-            for rank, (docid, score) in enumerate(run[qid], start=1):
-                f.write(f"{qid}\tQ0\t{docid}\t{rank}\t{score:.6f}\t{name}\n")
+# The search parts live in qe_search.py (shared with 06-08); re-exported here
+# so older code that loads this file by path keeps working
+from qe_search import (  # noqa: F401
+    DF_BINS, EXPANSION_SOURCES, METRICS, Run,
+    anchored_query, bow_query, char_type, check_ledger_topics as _check_ledger_topics, df_bin,
+    expansion_phrases, ja_analyzer, jterm, load_ledger, open_reader, paired_stats, per_query_metrics,
+    project_relative, repeat, rrf, search, search_counts, write_trec_gz,
+)
 
 
 # ==========================================
@@ -197,69 +79,45 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--bootstrap', type=int, default=2000)
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--no-trec', action='store_true', help="Do not write .trec.gz runs")
+    parser.add_argument('--expansion-source', choices=EXPANSION_SOURCES, default='words',
+                        help="What forms the expansion e: 'words' = the keywords (default, E1); "
+                             "'answer' = prompt C's fields.answer as a pseudo document, so rep{n} "
+                             "is q×n ⊕ answer (Query2doc). Queries without an answer use q only")
     return parser.parse_args()
 
 
 def check_ledger_topics(args, ledger: Dict[str, dict], qids: List[str]) -> None:
-    """
-    Refuse a ledger made for other topics. Without this, a forgotten --dataset or
-    --sample turns most topics into q-only runs and only shows up as a count.
-    """
-    meta = load_meta(args.expansions)
-    if meta is not None:
-        want = {'dataset': args.dataset, 'sample': args.sample,
-                'sample_seed': args.sample_seed if args.sample is not None else None}
-        diffs = [f"{k}: ledger={meta['topics'].get(k)!r}, now={v!r}"
-                 for k, v in want.items() if meta['topics'].get(k) != v]
-        if diffs:
-            raise SystemExit("✗ The ledger was generated for other topics (pass the same "
-                             "--dataset / --sample / --sample-seed):\n  " + "\n  ".join(diffs))
-    absent = sum(1 for q in qids if q not in ledger)
-    if absent > len(qids) / 2:
-        raise SystemExit(f"✗ {absent} of {len(qids)} topics are not in the ledger: wrong "
-                         f"--dataset / --sample, or an unfinished generation?")
-
-
-def project_relative(path) -> str:
-    """Path relative to the repo, or absolute when it lives elsewhere (e.g. copied from RTX)."""
-    resolved = Path(path).resolve()
-    return str(resolved.relative_to(PROJECT_ROOT)) if resolved.is_relative_to(PROJECT_ROOT) else str(resolved)
+    _check_ledger_topics(args.expansions, args, ledger, qids)
 
 
 def main():
     args = parse_args()
     resolve_common_args(args)
-    run_name, timestamp = make_run_name(f"{dataset_tag(args)}decompose", args.run_name)
+    # The answer condition gets its own default name so it is never mistaken for a keyword run
+    prefix = 'decompose' if args.expansion_source == 'words' else f'decompose_{args.expansion_source}'
+    run_name, timestamp = make_run_name(f"{dataset_tag(args)}{prefix}", args.run_name)
     results_dir = ensure_results_dir(args.results_dir)
     runs_dir = results_dir / f"{run_name}_runs"
     runs_dir.mkdir(exist_ok=True)
 
     print_section("Loading Data")
     topics, qrels = eval_data_from_args(args)
-    ledger = {}
-    with open(args.expansions, encoding='utf-8') as f:
-        for line_no, line in enumerate(f, start=1):
-            if not line.strip():
-                continue
-            # A crashed 03_gpt_expand run leaves a truncated last line; skip it
-            # like query_expansion.load_expansions does (later lines win)
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError as e:
-                print(f"⚠ Ignoring malformed line {line_no} in {args.expansions}: {e}")
-                continue
-            ledger[rec['query_id']] = rec
+    ledger = load_ledger(args.expansions)
     qids = list(topics)
     check_ledger_topics(args, ledger, qids)
-    missing = [q for q in qids if q not in ledger or not ledger[q].get('ok')]
-    print(f"✓ Ledger: {len(ledger)} records, {len(missing)} topics without a usable expansion (use q only)")
+    expansion_status = Counter(expansion_phrases(ledger.get(q), args.expansion_source)[1] for q in qids)
+    missing = len(qids) - expansion_status['ok']
+    print(f"✓ Ledger: {len(ledger)} records, {missing} topics without a usable expansion (use q only)")
+    if args.expansion_source != 'words':
+        print(f"  expansion source: {args.expansion_source} "
+              f"(failed generation: {expansion_status['failed']}, "
+              f"no {args.expansion_source}: {expansion_status['no_answer']})")
 
     print_section("Initializing")
     searcher = open_searcher(args.index, k1=args.k1, b=args.b)
-    reader = LuceneIndexReader(args.index) if Path(args.index).exists() \
-        else LuceneIndexReader.from_prebuilt_index(args.index)
+    reader = open_reader(args.index)
     num_docs = reader.stats()['documents']
-    analyzer = Analyzer(get_lucene_analyzer(language='ja'))
+    analyzer = ja_analyzer()
     jreader = searcher.object.reader
 
     df_cache: Dict[str, int] = {}
@@ -281,7 +139,7 @@ def main():
 
     def doc_freq(token: str) -> int:
         if token not in df_cache:
-            df_cache[token] = int(jreader.docFreq(JTerm('contents', token)))
+            df_cache[token] = int(jreader.docFreq(jterm(token)))
         return df_cache[token]
 
     print_section("Building token ledger (E2(a))")
@@ -294,9 +152,12 @@ def main():
     for qid in tqdm(qids, desc="Analyzing"):
         q = Counter(analyzer.analyze(topics[qid]))
         rec = ledger.get(qid)
-        words = rec['words'] if rec and rec.get('ok') else []
+        # words: the keywords, or [answer] with --expansion-source answer
+        words, status = expansion_phrases(rec, args.expansion_source)
         e = Counter(analyzer.analyze(' '.join(words))) if words else Counter()
-        if rec and rec.get('ok') and q + e != Counter(analyzer.analyze(rec['expanded'])):
+        # rec['expanded'] is q ⊕ keywords, so the check only applies to the keywords
+        if args.expansion_source == 'words' and status == 'ok' \
+                and q + e != Counter(analyzer.analyze(rec['expanded'])):
             concat_mismatch += 1
 
         gold_ids = [d for d, r in qrels.get(qid, {}).items() if r > 0]
@@ -321,7 +182,7 @@ def main():
             'exp_only': e if e else q,
         }
         for n in args.repeats:
-            conds[f'rep{n}'] = Counter({t: c * n for t, c in q.items()}) + e
+            conds[f'rep{n}'] = repeat(q, n) + e
         conditions[qid] = conds
         mass[qid] = {
             'q': sum(q.values()), 'dup': sum(dup.values()),
@@ -349,7 +210,7 @@ def main():
                 'chance_in_gold': 1.0 - (1.0 - df / num_docs) ** len(gold_ids),
             })
     print(f"✓ {len(token_rows)} (query, token) rows in {time.time() - t0:.1f}s; "
-          f"concat mismatches: {concat_mismatch}")
+          f"concat mismatches: {concat_mismatch if args.expansion_source == 'words' else 'n/a'}")
     # Without document vectors every new token silently counts as non-gold,
     # which would make the new_gold / new_nongold split meaningless
     if gold_docs_total and gold_docs_without_vector == gold_docs_total:
@@ -366,7 +227,7 @@ def main():
     for qid in tqdm(qids, desc="Searching"):
         for name in cond_names:
             counts = conditions[qid][name]
-            runs[name][qid] = search(searcher, bow_query(counts) if counts else None, args.depth)
+            runs[name][qid] = search_counts(searcher, counts, args.depth)
         runs['rrf'][qid] = rrf([runs['bm25'][qid], runs['full'][qid]], args.rrf_k, args.depth)
         cands = [d for d, _ in runs['bm25'][qid]]
         runs['anchor'][qid] = search(searcher, anchored_query(conditions[qid]['full'], cands), args.depth) \
@@ -453,7 +314,8 @@ def main():
         'new_by_df_bin': {b: agg([r for r in new_rows if df_bin(r['df']) == b])
                           for b in [df_bin(lo) for lo, _ in DF_BINS]},
         'new_oov': agg([r for r in new_rows if r['df'] == 0]),
-        'phrases': dict(phrase_stats),
+        # Phrase counts describe keyword lists; an answer is one passage, not phrases
+        'phrases': dict(phrase_stats) if args.expansion_source == 'words' else None,
     }
 
     print_section("Saving")
@@ -463,11 +325,15 @@ def main():
         'parameters': {'bm25_k1': args.k1, 'bm25_b': args.b, 'depth': args.depth,
                        'repeats': args.repeats, 'rrf_k': args.rrf_k,
                        'bootstrap': args.bootstrap, 'seed': args.seed,
-                       'expansions': project_relative(args.expansions)},
+                       'expansions': project_relative(args.expansions),
+                       'expansion_source': args.expansion_source},
+        # Queries searched with q only: generation failed, or (answer source) no answer
+        'expansion_status': dict(expansion_status),
         'num_queries': len(qids),
         'num_docs': num_docs,
         'gold_docs_without_vector': gold_docs_without_vector,
-        'concat_mismatch': concat_mismatch,
+        # Only checked for the keywords (null with --expansion-source answer)
+        'concat_mismatch': concat_mismatch if args.expansion_source == 'words' else None,
         'environment': run_meta(args),
         'vs_bm25': summary,
         'full_loss_overlap_recall_100': loss_overlap,
