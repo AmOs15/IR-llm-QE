@@ -129,6 +129,10 @@ PROMPTS = {
 # Prompts whose output is a passage, not a JSON array of words
 PASSAGE_PROMPTS = {'doc'}
 
+# JSON schema per prompt for constrained decoding (03_gpt_expand.py --json-schema).
+# Empty until the new A / B / C prompts are written; E1 ran without schemas.
+PROMPT_SCHEMAS: dict = {}
+
 
 # 過去のプロンプト
 LLM_SYSTEM_PROMPT = """あなたは「日本語クエリ拡張の類似語ジェネレータ」です。目的は、文書検索（IR）の再現率を高めつつ、精度低下（クエリ・ドリフト）を最小化することです。

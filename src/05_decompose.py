@@ -25,8 +25,9 @@ Conditions (q = original query tokens, e = expansion tokens):
     oracle_*      per-query best of runs        (I4, analysis only)
 
 Usage:
-    uv run python src/05_decompose.py
-    uv run python src/05_decompose.py --limit 30   # smoke test
+    uv run python src/05_decompose.py --expansions results/<date>/expansions_<run>.jsonl
+    uv run python src/05_decompose.py --expansions <ledger> --limit 30   # smoke test
+    uv run python src/05_decompose.py --dataset jagovfaqs --expansions <ledger>
 """
 
 import argparse
@@ -47,10 +48,11 @@ from pyserini.pyclass import autoclass
 from pyserini.search.lucene import querybuilder
 from tqdm import tqdm
 
+from query_expansion import load_meta
 from qe_common import (
-    PROJECT_ROOT, QRELS_FILE, RESULTS_DIR,
-    add_common_args, ensure_results_dir, load_eval_data, make_run_name,
-    open_searcher, print_section, run_meta,
+    BM25_B, BM25_K1, PROJECT_ROOT,
+    add_common_args, dataset_tag, ensure_results_dir, eval_data_from_args, make_run_name,
+    open_searcher, print_section, resolve_common_args, run_meta,
 )
 
 JTerm = autoclass('org.apache.lucene.index.Term')
@@ -64,7 +66,6 @@ JArrayList = autoclass('java.util.ArrayList')
 SHOULD = querybuilder.JBooleanClauseOccur.should.value
 FILTER = querybuilder.JBooleanClauseOccur.filter.value
 
-DEFAULT_EXPANSIONS = RESULTS_DIR / "2026-11-19" / "expansions_gpt_expand_cot_agr_ollama.jsonl"
 DF_BINS = [(0, 100), (100, 1_000), (1_000, 10_000), (10_000, 100_000), (100_000, None)]
 METRICS = ['recall_10', 'recall_100', 'recall_1000', 'ndcg_10']
 
@@ -185,10 +186,11 @@ def write_trec_gz(run: Run, path: Path, name: str) -> None:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     add_common_args(parser)
-    parser.add_argument('--expansions', type=Path, default=DEFAULT_EXPANSIONS,
+    # Required: the old default pointed at a preliminary (11/19) ledger
+    parser.add_argument('--expansions', type=Path, required=True,
                         help="Expansion ledger JSONL written by 03_gpt_expand.py")
-    parser.add_argument('--k1', type=float, default=0.9)
-    parser.add_argument('--b', type=float, default=0.4)
+    parser.add_argument('--k1', type=float, default=BM25_K1)
+    parser.add_argument('--b', type=float, default=BM25_B)
     parser.add_argument('--depth', type=int, default=1000)
     parser.add_argument('--repeats', type=int, nargs='+', default=[3, 5])
     parser.add_argument('--rrf-k', type=int, default=60)
@@ -196,6 +198,26 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--no-trec', action='store_true', help="Do not write .trec.gz runs")
     return parser.parse_args()
+
+
+def check_ledger_topics(args, ledger: Dict[str, dict], qids: List[str]) -> None:
+    """
+    Refuse a ledger made for other topics. Without this, a forgotten --dataset or
+    --sample turns most topics into q-only runs and only shows up as a count.
+    """
+    meta = load_meta(args.expansions)
+    if meta is not None:
+        want = {'dataset': args.dataset, 'sample': args.sample,
+                'sample_seed': args.sample_seed if args.sample is not None else None}
+        diffs = [f"{k}: ledger={meta['topics'].get(k)!r}, now={v!r}"
+                 for k, v in want.items() if meta['topics'].get(k) != v]
+        if diffs:
+            raise SystemExit("✗ The ledger was generated for other topics (pass the same "
+                             "--dataset / --sample / --sample-seed):\n  " + "\n  ".join(diffs))
+    absent = sum(1 for q in qids if q not in ledger)
+    if absent > len(qids) / 2:
+        raise SystemExit(f"✗ {absent} of {len(qids)} topics are not in the ledger: wrong "
+                         f"--dataset / --sample, or an unfinished generation?")
 
 
 def project_relative(path) -> str:
@@ -206,13 +228,14 @@ def project_relative(path) -> str:
 
 def main():
     args = parse_args()
-    run_name, timestamp = make_run_name("decompose", args.run_name)
+    resolve_common_args(args)
+    run_name, timestamp = make_run_name(f"{dataset_tag(args)}decompose", args.run_name)
     results_dir = ensure_results_dir(args.results_dir)
     runs_dir = results_dir / f"{run_name}_runs"
     runs_dir.mkdir(exist_ok=True)
 
     print_section("Loading Data")
-    topics, qrels = load_eval_data(args.limit)
+    topics, qrels = eval_data_from_args(args)
     ledger = {}
     with open(args.expansions, encoding='utf-8') as f:
         for line_no, line in enumerate(f, start=1):
@@ -227,6 +250,7 @@ def main():
                 continue
             ledger[rec['query_id']] = rec
     qids = list(topics)
+    check_ledger_topics(args, ledger, qids)
     missing = [q for q in qids if q not in ledger or not ledger[q].get('ok')]
     print(f"✓ Ledger: {len(ledger)} records, {len(missing)} topics without a usable expansion (use q only)")
 

@@ -16,14 +16,20 @@ Self-check (no data / index needed):
 
 import argparse
 import json
+import os
 import platform
 import sys
 import urllib.request
 from dataclasses import dataclass
-from typing import Optional, Protocol
+from typing import Any, Dict, Optional, Protocol
+
+from qe_common import machine_name
 
 
-OLLAMA_BASE_URL = "http://localhost:11434"
+# OLLAMA_BASE_URL lets the script talk to Ollama on another machine (e.g. the RTX
+# server). The generating machine is then the server: describe() records its
+# Ollama version and model digest, not the client's.
+OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
 OLLAMA_MODEL = "gpt-oss:20b"
 TRANSFORMERS_MODEL = "openai/gpt-oss-20b"
 
@@ -31,6 +37,8 @@ TRANSFORMERS_MODEL = "openai/gpt-oss-20b"
 HARMONY_FINAL_MARKER = "assistantfinal"
 
 BACKEND_CHOICES = ("auto", "ollama", "transformers")
+# gpt-oss reasoning levels. None = do not send (the model's default, as in E1)
+REASONING_EFFORTS = ("low", "medium", "high")
 
 
 @dataclass(frozen=True)
@@ -47,7 +55,8 @@ class LLMBackend(Protocol):
     model: str
 
     def generate(self, system: str, user: str, *, temperature: float, max_new_tokens: int,
-                 seed: Optional[int] = None) -> LLMResult: ...
+                 seed: Optional[int] = None, reasoning_effort: Optional[str] = None,
+                 json_schema: Optional[Dict[str, Any]] = None) -> LLMResult: ...
 
     def describe(self) -> dict: ...
 
@@ -68,7 +77,8 @@ class OllamaBackend:
         self.client = OpenAI(base_url=f"{base_url}/v1", api_key="ollama")
 
     def generate(self, system: str, user: str, *, temperature: float, max_new_tokens: int,
-                 seed: Optional[int] = None) -> LLMResult:
+                 seed: Optional[int] = None, reasoning_effort: Optional[str] = None,
+                 json_schema: Optional[Dict[str, Any]] = None) -> LLMResult:
         # temperature must be explicit: Ollama's default comes from each model's
         # Modelfile (1 for gpt-oss:20b, 0.8 otherwise), transformers' from
         # generation_config. Leaving it out lets the decoding drift silently.
@@ -77,9 +87,21 @@ class OllamaBackend:
         # prompt KV cache from earlier requests (verified 2026-12-08, see
         # results/2026-12-08/README.md). A seed reproduces a run only when the
         # model is freshly loaded and the same requests are sent in the same order.
-        kwargs = {}
+        #
+        # reasoning_effort: gpt-oss's low / medium / high. Fix it for every prompt in
+        # a comparison, or a prompt with more steps may simply think longer.
+        # json_schema: constrained decoding of the final answer (Ollama structured
+        # outputs), to cut parse failures.
+        kwargs: Dict[str, Any] = {}
         if seed is not None:
             kwargs["seed"] = seed
+        if reasoning_effort is not None:
+            kwargs["reasoning_effort"] = reasoning_effort
+        if json_schema is not None:
+            kwargs["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "expansion", "schema": json_schema, "strict": True},
+            }
         response = self.client.chat.completions.create(
             model=self.model,
             messages=[
@@ -100,8 +122,25 @@ class OllamaBackend:
             truncated=choice.finish_reason == "length",
             completion_tokens=getattr(usage, "completion_tokens", None))
 
+    def _get_json(self, path: str) -> Optional[dict]:
+        try:
+            with urllib.request.urlopen(f"{self.base_url}{path}", timeout=5) as resp:
+                return json.load(resp)
+        except Exception:
+            return None
+
     def describe(self) -> dict:
-        return {"backend": self.name, "model": self.model, "base_url": self.base_url}
+        """
+        Where and with what the generation runs. The same seed gives different
+        outputs on another machine, Ollama version or model build (Metal vs CUDA),
+        so a run must not mix them: compare these fields before resuming.
+        """
+        version = (self._get_json("/api/version") or {}).get("version")
+        tags = (self._get_json("/api/tags") or {}).get("models", [])
+        digest = next((m.get("digest") for m in tags if m.get("name") == self.model), None)
+        return {"backend": self.name, "model": self.model, "base_url": self.base_url,
+                "client_host": machine_name(), "ollama_version": version,
+                "model_digest": digest}
 
     def unload(self) -> None:
         """
@@ -150,7 +189,11 @@ class TransformersBackend:
         )
 
     def generate(self, system: str, user: str, *, temperature: float, max_new_tokens: int,
-                 seed: Optional[int] = None) -> LLMResult:
+                 seed: Optional[int] = None, reasoning_effort: Optional[str] = None,
+                 json_schema: Optional[Dict[str, Any]] = None) -> LLMResult:
+        if reasoning_effort is not None or json_schema is not None:
+            raise SystemExit("✗ --reasoning-effort and JSON schemas are only implemented for "
+                             "--backend ollama (also on the RTX server)")
         if seed is not None:
             from transformers import set_seed
             set_seed(seed)
@@ -177,7 +220,7 @@ class TransformersBackend:
         return LLMResult(text=raw.strip(), reasoning=None, raw=raw, truncated=True)
 
     def describe(self) -> dict:
-        return {"backend": self.name, "model": self.model}
+        return {"backend": self.name, "model": self.model, "client_host": machine_name()}
 
     def unload(self) -> None:
         """Nothing to unload: the pipeline lives in this process."""

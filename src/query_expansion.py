@@ -114,7 +114,9 @@ def expand_query(
     max_retries: int = DEFAULT_MAX_RETRIES,
     max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
     temperature: float = DEFAULT_TEMPERATURE,
-    seed: Optional[int] = None
+    seed: Optional[int] = None,
+    reasoning_effort: Optional[str] = None,
+    json_schema: Optional[Dict[str, Any]] = None,
 ) -> Expansion:
     """
     Expand query using LLM with retry mechanism.
@@ -129,6 +131,8 @@ def expand_query(
         max_new_tokens: Generation budget (reasoning + output)
         temperature: Sampling temperature (0 = greedy)
         seed: Run seed; attempt k uses attempt_seed(seed, k). None = no seed
+        reasoning_effort: gpt-oss reasoning level (None = model default)
+        json_schema: Constrain the final answer to this JSON schema (None = free text)
 
     Returns:
         Expansion (ok=False when every attempt failed)
@@ -147,7 +151,8 @@ def expand_query(
         try:
             result = backend.generate(
                 system_prompt, query_text,
-                temperature=temperature, max_new_tokens=max_new_tokens, seed=a_seed)
+                temperature=temperature, max_new_tokens=max_new_tokens, seed=a_seed,
+                reasoning_effort=reasoning_effort, json_schema=json_schema)
             reasoning_len = len(result.reasoning or "")
             # reasoning: the hidden CoT (Ollama's message.reasoning). gpt-oss thinks
             # there instead of in <thought>, so it is the only record of whether a
@@ -238,6 +243,18 @@ class ExpansionWriter:
 
     def __exit__(self, *exc) -> None:
         self.close()
+
+
+def meta_path(ledger: Path) -> Path:
+    """Sidecar of a ledger: expansions_<run>.jsonl -> expansions_<run>.meta.json"""
+    ledger = Path(ledger)
+    return ledger.with_name(ledger.stem + ".meta.json")
+
+
+def load_meta(ledger: Path) -> Optional[Dict[str, Any]]:
+    """The ledger's .meta.json (generation settings, topic set, sessions), or None for older ledgers."""
+    path = meta_path(ledger)
+    return json.loads(path.read_text(encoding='utf-8')) if path.exists() else None
 
 
 def load_expansions(path: Path) -> Dict[str, Expansion]:
