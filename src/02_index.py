@@ -3,15 +3,24 @@
 BM25 Index Builder for MIRACL Japanese Corpus
 
 Creates a Lucene-based BM25 index using Pyserini for the MIRACL Japanese corpus.
-The index uses Japanese language analyzer and standard BM25 parameters (k1=1.2, b=0.75).
+The index uses the Japanese language analyzer. BM25 parameters are not stored in the
+index: they are set at search time (qe_common.BM25_K1/BM25_B, the official k1=0.9, b=0.4).
 
 Requirements:
-- Java JDK 11+ must be installed and JAVA_HOME must be set
-- Corpus data must be downloaded first (run 01_download.py)
+- Java JDK 21+ must be installed and JAVA_HOME must be set
+- Corpus data must be downloaded first (run 01_download.py without --skip-corpus)
+
+Not needed for the default setup: the 03_* scripts use the prebuilt index
+miracl-v1.0-ja. Use --index indexes/miracl-ja-bm25 to search this one.
+
+Usage:
+    uv run python src/02_index.py
+    uv run python src/02_index.py --force   # delete and rebuild an existing index
 """
 
+import argparse
 import json
-import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -60,7 +69,7 @@ def check_corpus(corpus_dir: Path) -> bool:
     if not corpus_file.exists():
         print(f"✗ Corpus not found at {corpus_file}")
         print("\nPlease run the download script first:")
-        print("  poetry run python src/01_download.py")
+        print("  uv run python src/01_download.py")
         return False
 
     # Count documents
@@ -103,11 +112,9 @@ def get_index_stats(index_dir: Path) -> dict:
         Dictionary with index statistics
     """
     try:
-        # from pyserini.index import IndexReader
-        from pyserini.index.lucene import IndexReader
+        from pyserini.index.lucene import LuceneIndexReader
 
-
-        reader = IndexReader(str(index_dir))
+        reader = LuceneIndexReader(str(index_dir))
 
         stats = {
             'num_docs': reader.stats()['documents'],
@@ -236,7 +243,7 @@ def create_index(corpus_dir: Path, index_dir: Path, threads: int = 4) -> bool:
 
     try:
         # Run indexing command
-        result = subprocess.run(
+        subprocess.run(
             cmd,
             check=True,
             text=True,
@@ -257,8 +264,18 @@ def create_index(corpus_dir: Path, index_dir: Path, threads: int = 4) -> bool:
         return False
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument(
+        '--force', action='store_true',
+        help="Delete an existing index and rebuild it without asking")
+    return parser.parse_args()
+
+
 def main():
     """Main function to create BM25 index."""
+    args = parse_args()
+
     print("=" * 60)
     print("BM25 Index Builder for MIRACL Japanese")
     print("=" * 60)
@@ -282,14 +299,14 @@ def main():
         print("\n" + "=" * 60)
         print("Setup Required")
         print("=" * 60)
-        print("\nJava JDK 11+ is required for Pyserini.")
+        print("\nJava JDK 21+ is required for Pyserini.")
         print("\nInstallation instructions:")
         print("  macOS:")
-        print("    brew install openjdk@11")
-        print("    export JAVA_HOME=$(/usr/libexec/java_home -v 11)")
+        print("    brew install openjdk@21")
+        print("    export JAVA_HOME=$(/usr/libexec/java_home -v 21)")
         print("\n  Ubuntu/Debian:")
-        print("    sudo apt-get install openjdk-11-jdk")
-        print("    export JAVA_HOME=/usr/lib/jvm/java-11-openjdk-amd64")
+        print("    sudo apt-get install openjdk-21-jdk")
+        print("    export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64")
         return 1
 
     # Check corpus
@@ -334,12 +351,16 @@ def main():
         stats = get_index_stats(index_dir)
         print_index_stats(stats)
 
-        # If index has 0 documents, automatically delete it
-        if stats.get('num_docs', 0) == 0:
-            print("\n⚠ Index has 0 documents - automatically deleting and recreating...")
-            import shutil
+        if args.force:
+            print("\nDeleting existing index (--force)...")
             shutil.rmtree(index_dir)
-            print("✓ Empty index deleted")
+            print("✓ Existing index deleted")
+        elif not stats:
+            # Never delete automatically: unreadable stats can be a reader/API
+            # problem rather than a broken index.
+            print("\n✗ Could not read the existing index; leaving it untouched.")
+            print(f"  Inspect {index_dir}, then rerun with --force to rebuild it.")
+            return 1
         else:
             print("\nOptions:")
             print("  1. Use existing index (recommended)")
@@ -350,11 +371,10 @@ def main():
             if response not in ['y', 'yes']:
                 print("\n✓ Using existing index")
                 print("\nNext steps:")
-                print("  1. Run baseline search and evaluation: poetry run python src/03_baseline.py")
+                print("  1. Run baseline search and evaluation: uv run python src/03_baseline.py --index indexes/miracl-ja-bm25")
                 return 0
 
             print("\nDeleting existing index...")
-            import shutil
             shutil.rmtree(index_dir)
             print("✓ Existing index deleted")
 
@@ -398,11 +418,12 @@ def main():
     print("Next Steps")
     print("=" * 60)
     print("\nYou can now:")
-    print("  1. Run baseline search and evaluation: poetry run python src/03_baseline.py")
+    print("  1. Run baseline search and evaluation: uv run python src/03_baseline.py --index indexes/miracl-ja-bm25")
 
-    print("\nBM25 Parameters:")
-    print("  k1 = 1.2 (term frequency saturation)")
-    print("  b  = 0.75 (document length normalization)")
+    from qe_common import BM25_B, BM25_K1  # lazy: pulls in pyserini / the JVM
+    print("\nBM25 parameters are applied at search time, not stored in the index:")
+    print(f"  k1 = {BM25_K1} (term frequency saturation)")
+    print(f"  b  = {BM25_B} (document length normalization)")
 
     return 0
 
