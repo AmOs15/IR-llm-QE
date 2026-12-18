@@ -10,10 +10,11 @@ import re
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from llm_backend import LLMBackend
-from prompt import PASSAGE_PROMPTS
+from qe_common import load_meta, meta_path  # noqa: F401  (re-exported for 03_gpt_expand)
+from prompt import OBJECT_PROMPTS, PASSAGE_PROMPTS
 
 
 # Sampling at T=1.0, same as the 2025 RTX runs: gpt-oss-20b's generation_config
@@ -31,6 +32,10 @@ FLUSH_EVERY = 20
 # same output from the 2nd attempt on (verified 2026-12-08).
 SEED_STRIDE = 1000
 OUTPUT_TAG_RE = re.compile(r'<output>(.*?)</output>', re.DOTALL)
+# A whole output wrapped in a Markdown fence: ```json ... ``` (tolerated for object prompts)
+FENCE_RE = re.compile(r'^```[A-Za-z]*\s*\n?(.*?)\n?\s*```$', re.DOTALL)
+# Key of the expansion words in an object prompt's output
+KEYWORDS_FIELD = 'keywords'
 
 
 def attempt_seed(seed: Optional[int], attempt: int) -> Optional[int]:
@@ -54,6 +59,10 @@ class Expansion:
     # Added 2026-12-08; absent (None) in older JSONL files
     seed: Optional[int] = None                         # run seed (attempt seeds derive from it)
     attempt_log: Optional[List[Dict[str, Any]]] = None  # one entry per LLM attempt
+    # Added 2026-12-19; None for array / passage prompts and in older JSONL files.
+    # Object prompts (prompt.OBJECT_PROMPTS): every output field except keywords,
+    # e.g. {"query_analysis": ..., "candidates": [...], "removed": [...]} for b_steps
+    fields: Optional[Dict[str, Any]] = None
 
 
 def parse_llm_output(llm_response: str) -> Optional[List[str]]:
@@ -100,6 +109,44 @@ def parse_passage_output(llm_response: str) -> Optional[List[str]]:
     return [text] if text else None
 
 
+def parse_object_output(llm_response: str) -> Tuple[Optional[List[str]], Optional[Dict[str, Any]], Optional[str]]:
+    """
+    Parse an object prompt's output: {"keywords": [...], <other fields>}.
+
+    Surrounding whitespace and a ```json fence around the whole output are removed;
+    anything else must be a single JSON object.
+
+    Returns:
+        (words, fields, None) on success: words are the keywords that are non-empty
+        after stripping whitespace; fields are all the other keys.
+        (None, None, reason) on failure, reason one of
+        'empty output' / 'no JSON object' / 'no keywords' / 'keywords not a list of strings' /
+        'empty keywords'.
+    """
+    text = llm_response.strip()
+    fence = FENCE_RE.match(text)
+    if fence:
+        text = fence.group(1).strip()
+    if not text:
+        return None, None, 'empty output'
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError:
+        return None, None, 'no JSON object'
+    if not isinstance(obj, dict):
+        return None, None, 'no JSON object'
+    if KEYWORDS_FIELD not in obj:
+        return None, None, 'no keywords'
+    keywords = obj[KEYWORDS_FIELD]
+    if not isinstance(keywords, list) or not all(isinstance(w, str) for w in keywords):
+        return None, None, 'keywords not a list of strings'
+    words = [w.strip() for w in keywords if w.strip()]
+    if not words:
+        return None, None, 'empty keywords'
+    fields = {k: v for k, v in obj.items() if k != KEYWORDS_FIELD}
+    return words, fields, None
+
+
 def compose_query(original: str, words: List[str]) -> str:
     """Append expansion words to the original query."""
     return original + " " + " ".join(words)
@@ -141,6 +188,7 @@ def expand_query(
     reasoning_len = 0
     attempt_log: List[Dict[str, Any]] = []
     passage = prompt_name in PASSAGE_PROMPTS
+    is_object = prompt_name in OBJECT_PROMPTS
     parse = parse_passage_output if passage else parse_llm_output
 
     for attempt in range(1, max_retries + 1):
@@ -161,10 +209,16 @@ def expand_query(
                        reasoning_len=reasoning_len, latency_s=round(time.perf_counter() - t0, 3),
                        raw_output=result.raw, reasoning=result.reasoning)
 
-            word_list = parse(result.text)
+            fields = None
+            if is_object:
+                word_list, fields, reason = parse_object_output(result.text)
+            else:
+                word_list = parse(result.text)
+                reason = ("empty output" if passage or not result.text.strip()
+                          else "no JSON array")
             if word_list is None:
-                reason = (f"truncated at {max_new_tokens} tokens" if result.truncated
-                          else "empty output" if passage else "no JSON array")
+                if result.truncated:
+                    reason = f"truncated at {max_new_tokens} tokens"
                 error_msg = f"Failed to parse LLM output: {reason} (attempt {attempt}/{max_retries})"
                 log.update(status='parse_error', error=reason)
                 continue
@@ -183,6 +237,7 @@ def expand_query(
                 prompt=prompt_name,
                 seed=seed,
                 attempt_log=attempt_log,
+                fields=fields,
             )
 
         except Exception as e:
@@ -243,18 +298,6 @@ class ExpansionWriter:
 
     def __exit__(self, *exc) -> None:
         self.close()
-
-
-def meta_path(ledger: Path) -> Path:
-    """Sidecar of a ledger: expansions_<run>.jsonl -> expansions_<run>.meta.json"""
-    ledger = Path(ledger)
-    return ledger.with_name(ledger.stem + ".meta.json")
-
-
-def load_meta(ledger: Path) -> Optional[Dict[str, Any]]:
-    """The ledger's .meta.json (generation settings, topic set, sessions), or None for older ledgers."""
-    path = meta_path(ledger)
-    return json.loads(path.read_text(encoding='utf-8')) if path.exists() else None
 
 
 def load_expansions(path: Path) -> Dict[str, Expansion]:

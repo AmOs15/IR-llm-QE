@@ -148,6 +148,19 @@ def load_qrels(qrels_file: Path) -> Dict[str, Dict[str, int]]:
     return qrels
 
 
+def meta_path(ledger) -> Path:
+    """Sidecar of a ledger: expansions_<run>.jsonl -> expansions_<run>.meta.json"""
+    ledger = Path(ledger)
+    return ledger.with_name(ledger.stem + ".meta.json")
+
+
+def load_meta(ledger) -> Optional[dict]:
+    """The ledger's .meta.json (generation settings, topic set, sessions), or None for older ledgers."""
+    import json
+    path = meta_path(ledger)
+    return json.loads(path.read_text(encoding='utf-8')) if path.exists() else None
+
+
 def machine_name() -> str:
     """
     Stable name of this machine for run records. macOS hostnames change with the
