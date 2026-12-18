@@ -149,9 +149,12 @@ def expand_query(
                 system_prompt, query_text,
                 temperature=temperature, max_new_tokens=max_new_tokens, seed=a_seed)
             reasoning_len = len(result.reasoning or "")
+            # reasoning: the hidden CoT (Ollama's message.reasoning). gpt-oss thinks
+            # there instead of in <thought>, so it is the only record of whether a
+            # prompt's steps were followed. Added 2026-12-19; absent in older JSONL.
             log.update(completion_tokens=result.completion_tokens, truncated=result.truncated,
                        reasoning_len=reasoning_len, latency_s=round(time.perf_counter() - t0, 3),
-                       raw_output=result.raw)
+                       raw_output=result.raw, reasoning=result.reasoning)
 
             word_list = parse(result.text)
             if word_list is None:
