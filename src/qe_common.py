@@ -56,10 +56,21 @@ DATASETS = {
     'miracl-ja-train': Dataset(
         'miracl-ja-train', DATA_DIR / "topics" / "topics.train.tsv", DATA_DIR / "qrels" / "qrels.train.tsv",
         DEFAULT_INDEX, "Tuning (prompt pilot, n and RRF k). Same corpus and index as dev"),
-    'jagovfaqs': Dataset(
-        'jagovfaqs', DATA_DIR / "jagovfaqs" / "topics.tsv", DATA_DIR / "jagovfaqs" / "qrels.tsv",
+    # JaGovFaqs-22k from JMTEB (src/01_download_jagovfaqs.py, index: 02_index.py --collection jagovfaqs).
+    # One relevant answer per query; query_id = doc_id of that answer.
+    'jagovfaqs-test': Dataset(
+        'jagovfaqs-test', DATA_DIR / "jagovfaqs" / "topics.test.tsv", DATA_DIR / "jagovfaqs" / "qrels.test.tsv",
         str(PROJECT_ROOT / "indexes" / "jagovfaqs-bm25"),
-        "Second dataset (RQ4). Built from JMTEB; evaluated once with settings fixed on MIRACL train"),
+        "Second dataset (RQ4), final evaluation: JMTEB test split (3,420). "
+        "Evaluated once with settings fixed on MIRACL train. Never tune on it"),
+    'jagovfaqs-dev': Dataset(
+        'jagovfaqs-dev', DATA_DIR / "jagovfaqs" / "topics.dev.tsv", DATA_DIR / "jagovfaqs" / "qrels.dev.tsv",
+        str(PROJECT_ROOT / "indexes" / "jagovfaqs-bm25"),
+        "JMTEB validation split (3,419). Checks only (e.g. smoke tests); not for the reported numbers"),
+    'jagovfaqs-train': Dataset(
+        'jagovfaqs-train', DATA_DIR / "jagovfaqs" / "topics.train.tsv", DATA_DIR / "jagovfaqs" / "qrels.train.tsv",
+        str(PROJECT_ROOT / "indexes" / "jagovfaqs-bm25"),
+        "JMTEB train split (15,955). Not used in the plan (tuning is done on MIRACL train)"),
 }
 DEFAULT_DATASET = 'miracl-ja-dev'
 

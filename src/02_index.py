@@ -1,21 +1,27 @@
 #!/usr/bin/env python3
 """
-BM25 Index Builder for MIRACL Japanese Corpus
+BM25 Index Builder (MIRACL Japanese / JaGovFaqs-22k)
 
-Creates a Lucene-based BM25 index using Pyserini for the MIRACL Japanese corpus.
-The index uses the Japanese language analyzer. BM25 parameters are not stored in the
-index: they are set at search time (qe_common.BM25_K1/BM25_B, the official k1=0.9, b=0.4).
+Creates a Lucene-based BM25 index using Pyserini. The index uses the Japanese
+language analyzer (-language ja: Lucene's Kuromoji JapaneseAnalyzer, as in the
+prebuilt miracl-v1.0-ja) and stores positions, doc vectors (needed by RM3 and
+05_decompose.py) and raw documents. BM25 parameters are not stored in the index:
+they are set at search time (qe_common.BM25_K1/BM25_B, the official k1=0.9, b=0.4).
+
+Collections (--collection):
+- miracl-ja (default): data/corpus/corpus.jsonl (01_download.py without --skip-corpus)
+  -> indexes/miracl-ja-bm25. Not needed for the default setup: the 03_* scripts use
+  the prebuilt index miracl-v1.0-ja. Use --index indexes/miracl-ja-bm25 to search this one.
+- jagovfaqs: data/jagovfaqs/corpus/ (01_download_jagovfaqs.py) -> indexes/jagovfaqs-bm25,
+  the default index of --dataset jagovfaqs-*.
 
 Requirements:
 - Java JDK 21+ must be installed and JAVA_HOME must be set
-- Corpus data must be downloaded first (run 01_download.py without --skip-corpus)
-
-Not needed for the default setup: the 03_* scripts use the prebuilt index
-miracl-v1.0-ja. Use --index indexes/miracl-ja-bm25 to search this one.
 
 Usage:
     uv run python src/02_index.py
     uv run python src/02_index.py --force   # delete and rebuild an existing index
+    uv run python src/02_index.py --collection jagovfaqs
 """
 
 import argparse
@@ -26,6 +32,32 @@ import sys
 from pathlib import Path
 
 from tqdm import tqdm
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+# corpus: JSONL to check; convert_to: Pyserini-format directory to create from it
+# (None when the corpus is already {"id", "contents"}); expected_docs: for verification
+COLLECTIONS = {
+    'miracl-ja': {
+        'title': "MIRACL Japanese",
+        'corpus': BASE_DIR / "data" / "corpus" / "corpus.jsonl",
+        'convert_to': BASE_DIR / "data" / "corpus_pyserini",
+        'index': BASE_DIR / "indexes" / "miracl-ja-bm25",
+        'expected_docs': 6_953_614,
+        'download': "uv run python src/01_download.py",
+        'search': "uv run python src/03_baseline.py --index indexes/miracl-ja-bm25",
+    },
+    'jagovfaqs': {
+        'title': "JaGovFaqs-22k",
+        'corpus': BASE_DIR / "data" / "jagovfaqs" / "corpus" / "corpus.jsonl",
+        'convert_to': None,
+        'index': BASE_DIR / "indexes" / "jagovfaqs-bm25",
+        'expected_docs': 22_794,
+        'exact_count': True,  # one relevant doc per query: a missing doc is an unanswerable query
+        'download': "uv run python src/01_download_jagovfaqs.py",
+        'search': "uv run python src/03_baseline.py --dataset jagovfaqs-test",
+    },
+}
 
 
 def check_java() -> bool:
@@ -54,22 +86,21 @@ def check_java() -> bool:
         return False
 
 
-def check_corpus(corpus_dir: Path) -> bool:
+def check_corpus(corpus_file: Path, download_cmd: str = "uv run python src/01_download.py") -> bool:
     """
     Check if corpus data exists.
 
     Args:
-        corpus_dir: Directory containing corpus data
+        corpus_file: Corpus JSONL file
+        download_cmd: Command that creates it (printed when missing)
 
     Returns:
         True if corpus exists, False otherwise
     """
-    corpus_file = corpus_dir / "corpus.jsonl"
-
     if not corpus_file.exists():
         print(f"✗ Corpus not found at {corpus_file}")
         print("\nPlease run the download script first:")
-        print("  uv run python src/01_download.py")
+        print(f"  {download_cmd}")
         return False
 
     # Count documents
@@ -238,7 +269,7 @@ def create_index(corpus_dir: Path, index_dir: Path, threads: int = 4) -> bool:
 
     print("\nRunning indexer...")
     print(f"Command: {' '.join(cmd)}")
-    print("\nThis may take 30-60 minutes depending on your system...")
+    print("\nThis may take 30-60 minutes for MIRACL (about a minute for JaGovFaqs)...")
     print("-" * 60)
 
     try:
@@ -269,6 +300,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         '--force', action='store_true',
         help="Delete an existing index and rebuild it without asking")
+    parser.add_argument('--threads', type=int, default=4, help="Indexing threads (default: 4)")
+    parser.add_argument(
+        '--collection', choices=sorted(COLLECTIONS), default='miracl-ja',
+        help="Corpus to index (default: miracl-ja)")
     return parser.parse_args()
 
 
@@ -276,14 +311,16 @@ def main():
     """Main function to create BM25 index."""
     args = parse_args()
 
+    cfg = COLLECTIONS[args.collection]
     print("=" * 60)
-    print("BM25 Index Builder for MIRACL Japanese")
+    print(f"BM25 Index Builder for {cfg['title']}")
     print("=" * 60)
 
     # Define paths
-    base_dir = Path(__file__).parent.parent
-    corpus_dir = base_dir / "data" / "corpus"
-    index_dir = base_dir / "indexes" / "miracl-ja-bm25"
+    base_dir = BASE_DIR
+    original_corpus = cfg['corpus']
+    corpus_dir = original_corpus.parent
+    index_dir = cfg['index']
 
     print(f"\nBase directory: {base_dir}")
     print(f"Corpus directory: {corpus_dir}")
@@ -310,7 +347,7 @@ def main():
         return 1
 
     # Check corpus
-    if not check_corpus(corpus_dir):
+    if not check_corpus(original_corpus, cfg['download']):
         return 1
 
     # Convert corpus to Pyserini format
@@ -318,15 +355,21 @@ def main():
     print("Converting Corpus Format")
     print("=" * 60)
 
-    original_corpus = corpus_dir / "corpus.jsonl"
-    pyserini_corpus_dir = base_dir / "data" / "corpus_pyserini"
-    pyserini_corpus_file = pyserini_corpus_dir / "corpus.jsonl"
+    if cfg['convert_to'] is None:
+        # Already {"id", "contents"}: index the corpus directory as is
+        pyserini_corpus_dir = corpus_dir
+        print(f"✓ Corpus is already in Pyserini format: {corpus_dir}")
+    else:
+        pyserini_corpus_dir = cfg['convert_to']
+        pyserini_corpus_file = pyserini_corpus_dir / "corpus.jsonl"
 
-    # Create directory for Pyserini corpus
-    pyserini_corpus_dir.mkdir(parents=True, exist_ok=True)
+        # Create directory for Pyserini corpus
+        pyserini_corpus_dir.mkdir(parents=True, exist_ok=True)
 
     # Check if converted corpus already exists
-    if pyserini_corpus_file.exists():
+    if cfg['convert_to'] is None:
+        pass
+    elif pyserini_corpus_file.exists():
         print(f"✓ Pyserini-format corpus already exists at {pyserini_corpus_file}")
         with open(pyserini_corpus_file, 'r', encoding='utf-8') as f:
             pyserini_doc_count = sum(1 for _ in f)
@@ -371,7 +414,7 @@ def main():
             if response not in ['y', 'yes']:
                 print("\n✓ Using existing index")
                 print("\nNext steps:")
-                print("  1. Run baseline search and evaluation: uv run python src/03_baseline.py --index indexes/miracl-ja-bm25")
+                print(f"  1. Run baseline search and evaluation: {cfg['search']}")
                 return 0
 
             print("\nDeleting existing index...")
@@ -383,7 +426,7 @@ def main():
     print("Creating Index")
     print("=" * 60)
 
-    success = create_index(pyserini_corpus_dir, index_dir, threads=4)
+    success = create_index(pyserini_corpus_dir, index_dir, threads=args.threads)
 
     if not success:
         print("\n" + "=" * 60)
@@ -406,10 +449,11 @@ def main():
 
     # Verify document count
     if stats.get('num_docs', 0) > 0:
-        expected_docs = 6_953_614
+        expected_docs = cfg['expected_docs']
         actual_docs = stats['num_docs']
 
-        if abs(expected_docs - actual_docs) / expected_docs < 0.01:
+        tolerance = 0 if cfg.get('exact_count') else 0.01
+        if abs(expected_docs - actual_docs) / expected_docs <= tolerance:
             print(f"\n✓ Document count verified: {actual_docs:,} (expected: {expected_docs:,})")
         else:
             print(f"\n⚠ Document count mismatch: {actual_docs:,} (expected: {expected_docs:,})")
@@ -418,7 +462,7 @@ def main():
     print("Next Steps")
     print("=" * 60)
     print("\nYou can now:")
-    print("  1. Run baseline search and evaluation: uv run python src/03_baseline.py --index indexes/miracl-ja-bm25")
+    print(f"  1. Run baseline search and evaluation: {cfg['search']}")
 
     from qe_common import BM25_B, BM25_K1  # lazy: pulls in pyserini / the JVM
     print("\nBM25 parameters are applied at search time, not stored in the index:")
