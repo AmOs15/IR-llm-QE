@@ -7,6 +7,7 @@ Memo/
 results/
 *.log
 docs/*
+thesis/*
 
 # uv / Python
 .venv/
