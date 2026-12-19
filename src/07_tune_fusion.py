@@ -5,12 +5,14 @@ Grid search of the fusion parameters on saved expansion ledgers (no LLM call):
     rep n   q×n ⊕ e                 n in --repeats (default 1 2 3 5 8 10; n=1 is full)
     RRF k   RRF(BM25(q), BM25(q ⊕ e)) k in --rrf-k  (default 10 30 60 100)
 
-For every candidate the mean Recall@100 and nDCG@10 over the topics are
-computed per ledger and averaged over the ledgers (e.g. three seeds, or several
-prompts). The candidate with the highest ledger-averaged mean Recall@100 is
-chosen, separately for rep n and RRF k. Ties (within 1e-9) go to the smaller n,
-and to the k closest to 60 (the 05_decompose.py default, from Cormack et al.
-2009), then to the smaller k. The chosen values are printed as options for
+For every candidate the mean Recall@100, nDCG@10 and Recall@10 over the topics
+are computed per ledger and averaged over the ledgers (e.g. three seeds, or
+several prompts). The candidate with the highest ledger-averaged mean of
+--select-metric (default nDCG@10, the primary metric) is chosen, separately for
+rep n and RRF k. The values the other metrics would choose are reported too, so
+a reader can see whether the choice depends on the metric. Ties (within 1e-9)
+go to the smaller n, and to the k closest to 60 (the 05_decompose.py default,
+from Cormack et al. 2009), then to the smaller k. The chosen values are printed as options for
 05_decompose.py (--repeats N --rrf-k K).
 
 Tune on MIRACL-ja train (methods §6.2), never on dev.
@@ -47,7 +49,9 @@ from qe_search import (
 # Metrics reported for every candidate. R@1000 is left out: rep n is only
 # searched to EVAL_DEPTH.
 TUNE_METRICS = ('recall_100', 'ndcg_10', 'recall_10')
-SELECT_METRIC = 'recall_100'
+# Primary metric (methods §8): nDCG@10, official for MIRACL and for JMTEB's JaGovFaqs
+DEFAULT_SELECT_METRIC = 'ndcg_10'
+METRIC_LABELS = {'recall_100': 'R@100', 'ndcg_10': 'nDCG@10', 'recall_10': 'R@10'}
 EVAL_DEPTH = 100
 TIE = 1e-9
 DEFAULT_RRF_K = 60
@@ -83,6 +87,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--b', type=float, default=BM25_B)
     parser.add_argument('--expansion-source', choices=EXPANSION_SOURCES, default='words',
                         help="'answer' tunes q×n ⊕ answer (prompt C's pseudo document) instead")
+    parser.add_argument('--select-metric', choices=TUNE_METRICS, default=DEFAULT_SELECT_METRIC,
+                        help=f"Metric that chooses n and k (default {DEFAULT_SELECT_METRIC})")
     args = parser.parse_args()
     if args.labels is not None and len(args.labels) != len(args.expansions):
         parser.error("--labels needs one label per --expansions file")
@@ -177,13 +183,20 @@ def main() -> int:
                 'diff_vs_bm25': float(np.mean(vals) - table['bm25'][m]['mean']) if name != 'bm25' else 0.0,
             }
 
-    rep_score = {n: table[f'rep{n}'][SELECT_METRIC]['mean'] for n in repeats}
-    rrf_score = {k: table[f'rrf_k{k}'][SELECT_METRIC]['mean'] for k in ks}
-    best_n = choose(repeats, rep_score, tie_key=lambda n: n)
-    best_k = choose(ks, rrf_score, tie_key=lambda k: (abs(k - DEFAULT_RRF_K), k))
-    rep_ties = [n for n in repeats if rep_score[n] >= rep_score[best_n] - TIE]
-    rrf_ties = [k for k in ks if rrf_score[k] >= rrf_score[best_k] - TIE]
+    def select(metric: str):
+        rep_score = {n: table[f'rep{n}'][metric]['mean'] for n in repeats}
+        rrf_score = {k: table[f'rrf_k{k}'][metric]['mean'] for k in ks}
+        n = choose(repeats, rep_score, tie_key=lambda n: n)
+        k = choose(ks, rrf_score, tie_key=lambda k: (abs(k - DEFAULT_RRF_K), k))
+        return (n, k, [c for c in repeats if rep_score[c] >= rep_score[n] - TIE],
+                [c for c in ks if rrf_score[c] >= rrf_score[k] - TIE])
+
+    select_metric = args.select_metric
+    best_n, best_k, rep_ties, rrf_ties = select(select_metric)
+    # What each metric would choose (robustness of the choice to the metric)
+    by_metric = {m: dict(zip(('repeats', 'rrf_k'), select(m)[:2])) for m in TUNE_METRICS}
     decompose_options = f"--repeats {best_n} --rrf-k {best_k}"
+    sel_label = METRIC_LABELS[select_metric]
 
     print_section("Saving")
     report = {
@@ -193,7 +206,7 @@ def main() -> int:
             'bm25_k1': args.k1, 'bm25_b': args.b, 'repeats': repeats, 'rrf_k': ks,
             'rrf_depth': args.rrf_depth, 'eval_depth': EVAL_DEPTH,
             'expansion_source': args.expansion_source,
-            'select_metric': SELECT_METRIC,
+            'select_metric': select_metric,
             'tie_rule': f"within {TIE}: smaller n; k closest to {DEFAULT_RRF_K}, then smaller k",
         },
         'ledgers': [{'label': label, 'path': project_relative(path), 'expansion_status': status[label]}
@@ -203,7 +216,8 @@ def main() -> int:
         'table': table,
         'selected': {'dataset': args.dataset, 'repeats': best_n, 'rrf_k': best_k,
                      'repeats_tied': rep_ties, 'rrf_k_tied': rrf_ties,
-                     'decompose_options': decompose_options},
+                     'decompose_options': decompose_options,
+                     'by_metric': by_metric},
     }
     out_json = results_dir / f"{run_name}.json"
     out_json.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -222,12 +236,12 @@ def main() -> int:
              + (f"（先頭 {args.limit} 件）" if args.limit else ""),
              f"- 拡張 e：{'拡張語（words）' if args.expansion_source == 'words' else 'answer（擬似文書）'}",
              "- 台帳：" + "、".join(f"{label}（`{project_relative(p)}`）" for label, p in zip(labels, args.expansions)),
-             f"- 選び方：台帳ごとの R@100 の平均を、台帳の間で平均した値が最大のもの。"
+             f"- 選び方：台帳ごとの {sel_label} の平均を、台帳の間で平均した値が最大のもの。"
              f"同点（差 {TIE} 以内）は n が小さいもの、k が {DEFAULT_RRF_K} に近いもの（同じなら小さいもの）",
              f"- 深さ：RRF に入れる BM25(q)・BM25(q ⊕ e) は {args.rrf_depth}（05_decompose.py と同じ）、"
              f"rep n は {EVAL_DEPTH}", ""]
-    for m in ('recall_100', 'ndcg_10'):
-        lines += [f"## {m}", "",
+    for m in (select_metric,) + tuple(m for m in TUNE_METRICS if m != select_metric):
+        lines += [f"## {m}" + ("（選ぶ指標）" if m == select_metric else ""), "",
                   "| 条件 | " + " | ".join(labels) + " | 平均 ± SD | BM25 との差 |",
                   "|---|" + "---|" * (len(labels) + 2)]
         for name in names:
@@ -237,9 +251,11 @@ def main() -> int:
                          + f" | {t['mean']:.4f} ± {t['sd']:.4f} | {t['diff_vs_bm25']:+.4f} |")
         lines.append("")
     lines += [f"**選んだ値**：n = {best_n}、k = {best_k}"
-              + (f"（R@100 が同点の候補：n ∈ {rep_ties}）" if len(rep_ties) > 1 else "")
-              + (f"（R@100 が同点の候補：k ∈ {rrf_ties}）" if len(rrf_ties) > 1 else ""), "",
-              f"05_decompose.py に渡すとき：`{decompose_options}`", ""]
+              + (f"（{sel_label} が同点の候補：n ∈ {rep_ties}）" if len(rep_ties) > 1 else "")
+              + (f"（{sel_label} が同点の候補：k ∈ {rrf_ties}）" if len(rrf_ties) > 1 else ""), "",
+              f"05_decompose.py に渡すとき：`{decompose_options}`", "",
+              "指標ごとに選ぶと：" + "、".join(f"{METRIC_LABELS[m]} → n = {v['repeats']}、k = {v['rrf_k']}"
+                                         for m, v in by_metric.items()), ""]
     out_md = results_dir / f"{run_name}.md"
     out_md.write_text("\n".join(lines), encoding='utf-8')
     print("\n".join(lines))
