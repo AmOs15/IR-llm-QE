@@ -70,6 +70,10 @@ from query_expansion import (
 
 
 DEFAULT_PROMPT = 'cot_agr'
+# Queries in a row whose every attempt was an API error before the run stops. That
+# means Ollama is down (crash, restart for an update): without the stop, every
+# remaining query would be recorded as failed within seconds.
+DEFAULT_MAX_API_FAILURE_STREAK = 5
 
 
 # ==========================================
@@ -78,6 +82,12 @@ DEFAULT_PROMPT = 'cot_agr'
 def needs_generation(qid: str, cached: Dict[str, Expansion], retry_failed: bool) -> bool:
     """A topic goes to the LLM when it is not cached, or failed and --retry-failed is set."""
     return qid not in cached or (retry_failed and not cached[qid].ok)
+
+
+def all_api_errors(expansion: Expansion) -> bool:
+    """Every attempt failed before the model answered (the server, not the output)."""
+    return (not expansion.ok and bool(expansion.attempt_log)
+            and all(a.get('status') == 'api_error' for a in expansion.attempt_log))
 
 
 def expand_all(
@@ -93,9 +103,15 @@ def expand_all(
     retry_failed: bool = False,
     reasoning_effort: Optional[str] = None,
     json_schema: Optional[Dict[str, Any]] = None,
+    max_api_failure_streak: int = DEFAULT_MAX_API_FAILURE_STREAK,
 ) -> Dict[str, Expansion]:
     """
     Expand every topic, reusing cached expansions and calling the LLM for the rest.
+
+    A query whose every attempt was an API error is held back from the ledger until
+    a later query reaches the model. After max_api_failure_streak such queries in a
+    row (0 = never) the run stops without recording them, so a plain resume
+    (--expansions-in, no --retry-failed) sends exactly those queries again.
 
     Args:
         topics: Dictionary of query_id to query text
@@ -108,6 +124,7 @@ def expand_all(
         temperature: Sampling temperature
         seed: Run seed passed to expand_query (None = no seed)
         retry_failed: Also send cached records with ok=False back to the LLM
+        max_api_failure_streak: Stop after this many all-API-error queries in a row
 
     Returns:
         Dictionary mapping query_id to Expansion
@@ -117,12 +134,26 @@ def expand_all(
 
     print(f"\nReusing {len(expansions)} cached expansions, expanding {len(pending)} with the LLM...")
 
+    held: List[Expansion] = []
     for query_id, original_query in tqdm(pending.items(), desc="Expanding"):
         expansion = expand_query(
             query_id, original_query, backend, PROMPTS[prompt_name], prompt_name,
             max_retries, max_new_tokens, temperature, seed, reasoning_effort, json_schema)
-        writer.write(expansion)
         expansions[query_id] = expansion
+        if max_api_failure_streak > 0 and all_api_errors(expansion):
+            held.append(expansion)
+            if len(held) >= max_api_failure_streak:
+                raise SystemExit(
+                    f"✗ {len(held)} queries in a row failed with API errors (is Ollama running?). "
+                    f"Last error: {expansion.error}\n  Stopped without recording them. After fixing "
+                    f"the server, resume with --expansions-in {writer.path}")
+            continue
+        for h in held:
+            writer.write(h)
+        held.clear()
+        writer.write(expansion)
+    for h in held:
+        writer.write(h)
 
     return expansions
 
@@ -279,6 +310,10 @@ def parse_args() -> argparse.Namespace:
         '--retry-failed', action='store_true',
         help="With --expansions-in, also regenerate cached queries that failed every attempt "
              "(e.g. after Ollama went down mid-run). Off by default so a finished ledger replays as is")
+    parser.add_argument(
+        '--max-api-failure-streak', type=int, default=DEFAULT_MAX_API_FAILURE_STREAK,
+        help="Stop after this many queries in a row whose every attempt was an API error "
+             f"(Ollama down), without recording them (default: {DEFAULT_MAX_API_FAILURE_STREAK}, 0 = never)")
     parser.add_argument(
         '--no-unload', action='store_true',
         help="Do not unload the model before generating (breaks run-level reproducibility)")
@@ -510,10 +545,20 @@ def main():
         expansions = expand_all(
             topics, cached, backend, prompt_name, writer,
             args.max_retries, args.max_new_tokens, args.temperature, seed, args.retry_failed,
-            args.reasoning_effort, json_schema)
+            args.reasoning_effort, json_schema, args.max_api_failure_streak)
 
     if needs_llm:
-        meta['sessions'][-1]['finished'] = datetime.now().isoformat()
+        session = meta['sessions'][-1]
+        session['finished'] = datetime.now().isoformat()
+        # The Ollama app can update itself (and restart the server) during a long run:
+        # outputs before and after would not come from the same build
+        after = backend.describe()
+        changed = {k: {'start': settings.get(k), 'end': after.get(k)} for k in PROBED_SETTINGS
+                   if None not in (settings.get(k), after.get(k)) and settings.get(k) != after.get(k)}
+        session['changed_during_session'] = changed or None
+        if changed:
+            print(f"⚠ The server changed during generation: {changed}. "
+                  "Records before and after come from different builds")
         write_meta(expansions_file, meta)
 
     if args.generate_only:
