@@ -321,9 +321,15 @@ TEXT_FIELDS = {'query_analysis', 'answer'}
 
 
 def _object_schema(fields) -> dict:
-    """JSON schema of an object prompt: all fields required, nothing else, arrays of strings."""
+    """
+    JSON schema of an object prompt: all fields required, nothing else, arrays of strings.
+    keywords must have at least one item (2026-12-19: an empty list was only caught by a
+    retry); candidates is left unconstrained and removed may legitimately be empty.
+    """
     props = {f: {'type': 'string'} if f in TEXT_FIELDS
              else {'type': 'array', 'items': {'type': 'string'}} for f in fields}
+    if 'keywords' in props:
+        props['keywords']['minItems'] = 1
     return {'type': 'object', 'properties': props, 'required': list(fields),
             'additionalProperties': False}
 

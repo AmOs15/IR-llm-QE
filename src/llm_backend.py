@@ -8,6 +8,7 @@ This module hides how each runtime does that.
 
 Backends:
 - ollama       : Mac (Metal) via Ollama's OpenAI-compatible API, model gpt-oss:20b
+                 (another pulled model with --model in 03_gpt_expand.py)
 - transformers : RTX (CUDA) via transformers pipeline, model openai/gpt-oss-20b (MXFP4)
 
 Self-check (no data / index needed):
@@ -239,6 +240,15 @@ def ollama_has_model(model: str = OLLAMA_MODEL, base_url: str = OLLAMA_BASE_URL,
     return any(m.get("name") == model for m in tags.get("models", []))
 
 
+def ollama_model_tag(model: str) -> str:
+    """
+    The model name as Ollama lists it (/api/tags, /api/ps): with its tag, ':latest' when
+    none is given. Without it the has-model check, the digest in describe() and unload()
+    would not find the model.
+    """
+    return model if ':' in model.rsplit('/', 1)[-1] else model + ':latest'
+
+
 def cuda_available() -> bool:
     try:
         import torch
@@ -247,40 +257,51 @@ def cuda_available() -> bool:
         return False
 
 
-def resolve_backend_name(requested: str) -> str:
+def resolve_backend_name(requested: str, ollama_model: str = OLLAMA_MODEL) -> str:
     """
     Resolve --backend auto to a concrete backend.
 
-    1. CUDA available       -> transformers (same path as the 2025 RTX runs)
-    2. Ollama has the model -> ollama
-    3. otherwise            -> SystemExit with how to fix it
+    1. CUDA available              -> transformers (same path as the 2025 RTX runs)
+    2. Ollama has `ollama_model`   -> ollama
+    3. otherwise                   -> SystemExit with how to fix it
     """
     if requested != "auto":
         return requested
 
     if cuda_available():
         return "transformers"
-    if ollama_has_model():
+    if ollama_has_model(ollama_model_tag(ollama_model)):
         return "ollama"
 
     raise SystemExit(
         "✗ No LLM backend available.\n"
-        f"  Mac : ollama serve  (and: ollama pull {OLLAMA_MODEL})\n"
+        f"  Mac : ollama serve  (and: ollama pull {ollama_model})\n"
         "  RTX : uv sync --extra cuda")
 
 
-def create_backend(requested: str = "auto") -> LLMBackend:
-    """Create a backend; the resolved choice is always printed."""
-    name = resolve_backend_name(requested)
+def create_backend(requested: str = "auto", model: Optional[str] = None) -> LLMBackend:
+    """
+    Create a backend; the resolved choice is always printed.
+
+    model: the Ollama model tag (None = OLLAMA_MODEL). The transformers backend only
+    runs TRANSFORMERS_MODEL: its output split (HARMONY_FINAL_MARKER) is gpt-oss's
+    harmony format, so any other model is refused (None or TRANSFORMERS_MODEL = ok).
+    """
+    name = resolve_backend_name(requested, model or OLLAMA_MODEL)
     print(f"LLM backend: {name}" + (" (resolved from auto)" if requested == "auto" else ""))
 
     if name == "ollama":
-        if not ollama_has_model():
+        model = ollama_model_tag(model or OLLAMA_MODEL)
+        if not ollama_has_model(model):
             raise SystemExit(
-                f"✗ Ollama is not reachable at {OLLAMA_BASE_URL} or {OLLAMA_MODEL} is not pulled.\n"
-                f"  Run: ollama serve  /  ollama pull {OLLAMA_MODEL}")
-        return OllamaBackend()
+                f"✗ Ollama is not reachable at {OLLAMA_BASE_URL} or {model} is not pulled.\n"
+                f"  Run: ollama serve  /  ollama pull {model}")
+        return OllamaBackend(model)
     if name == "transformers":
+        if model not in (None, TRANSFORMERS_MODEL):
+            raise SystemExit(
+                f"✗ --model {model}: the transformers backend only runs {TRANSFORMERS_MODEL} "
+                "(it parses gpt-oss's harmony output). For other models pass --backend ollama")
         return TransformersBackend()
     raise SystemExit(f"✗ Unknown backend: {name}")
 
@@ -288,12 +309,13 @@ def create_backend(requested: str = "auto") -> LLMBackend:
 # ==========================================
 # Self-check
 # ==========================================
-def probe(backend_name: str, prompt_name: str, query: str, max_new_tokens: int, temperature: float) -> int:
+def probe(backend_name: str, prompt_name: str, query: str, max_new_tokens: int, temperature: float,
+          model: Optional[str] = None) -> int:
     """Run one expansion and show what the backend returned and how it parses."""
     from prompt import PROMPTS
     from query_expansion import parse_llm_output
 
-    backend = create_backend(backend_name)
+    backend = create_backend(backend_name, model)
     print(f"describe : {backend.describe()}")
     print(f"prompt   : {prompt_name}")
     print(f"query    : {query}")
@@ -318,12 +340,14 @@ def main() -> int:
     parser.add_argument('--query', default="日本テレビ系列『ZIP!』の初代の司会は誰ですか？")
     parser.add_argument('--max-new-tokens', type=int, default=2048)
     parser.add_argument('--temperature', type=float, default=1.0)
+    parser.add_argument('--model', default=None,
+                        help=f"Ollama model tag (default: {OLLAMA_MODEL}); transformers runs {TRANSFORMERS_MODEL} only")
     args = parser.parse_args()
 
     if not args.probe:
-        print(f"Resolved backend: {resolve_backend_name(args.backend)}")
+        print(f"Resolved backend: {resolve_backend_name(args.backend, args.model or OLLAMA_MODEL)}")
         return 0
-    return probe(args.backend, args.prompt, args.query, args.max_new_tokens, args.temperature)
+    return probe(args.backend, args.prompt, args.query, args.max_new_tokens, args.temperature, args.model)
 
 
 if __name__ == "__main__":

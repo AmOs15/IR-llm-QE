@@ -7,7 +7,10 @@ for choosing a prompt.
 Per ledger (expansions_<run>.jsonl, plus its .meta.json when present):
 - queries, queries that failed every attempt (count, rate)
 - failure reasons per attempt: empty output / truncated / no JSON (object or array) /
-  keywords missing / keywords not strings / keywords empty / API error (500 etc.)
+  keywords missing / keywords not strings / keywords empty / contaminated keywords /
+  contaminated answer (query_expansion.VALIDATION_VERSION 2) / API error (500 etc.)
+- successful queries with field_issues (contaminated fields not used for retrieval,
+  e.g. b_steps' query_analysis: recorded, not a failure), in total and per field
 - attempts per query, latency per query (mean, median), output tokens and reasoning
   characters per attempt, truncated attempts, keywords per successful query (median)
 - share of successful queries whose step fields (Expansion.fields: query_analysis,
@@ -43,8 +46,8 @@ DEFAULT_MIN_FIELD_RATE = 0.95
 MAY_BE_EMPTY = {'removed'}
 
 REASONS = ['empty output', 'truncated', 'no JSON object', 'no JSON array', 'no keywords',
-           'keywords not strings', 'empty keywords', 'API error (500)', 'API error (other)',
-           'other']
+           'keywords not strings', 'empty keywords', 'contaminated keywords', 'contaminated answer',
+           'API error (500)', 'API error (other)', 'other']
 
 
 def classify_attempt(a: Dict[str, Any]) -> Optional[str]:
@@ -126,6 +129,10 @@ def summarize(path: Path, max_fail_rate: float, min_field_rate: float) -> Dict[s
     reasoning = [len(a['reasoning']) if a.get('reasoning') else a.get('reasoning_len', 0)
                  for a in attempts if 'reasoning' in a or 'reasoning_len' in a]
     n_words = [len(e.words) for e in ok if e.words is not None]
+    # Ledgers made before VALIDATION_VERSION 2 (no validation_version in .meta.json) were
+    # not checked for contamination: their counts are not 0 but unknown
+    issue_fields = Counter(f for e in ok for f in (e.field_issues or {}))
+    issues_checked = (gen.get('validation_version') or 1) >= 2
 
     # The step fields expected come from today's prompt.py: flag ledgers made with another text
     prompt_changed = None
@@ -141,8 +148,9 @@ def summarize(path: Path, max_fail_rate: float, min_field_rate: float) -> Dict[s
         'ledger': str(path),
         'prompt': prompts[0] if len(prompts) == 1 else prompts,
         'dataset': (meta.get('topics') or {}).get('dataset'),
-        'settings': {k: gen.get(k) for k in ('reasoning_effort', 'max_new_tokens', 'temperature',
-                                             'seed', 'json_schema_sha256', 'prompt_sha256')
+        'settings': {k: gen.get(k) for k in ('model', 'reasoning_effort', 'max_new_tokens', 'temperature',
+                                             'seed', 'json_schema_sha256', 'prompt_sha256',
+                                             'validation_version')
                      } if gen else None,
         'prompt_changed_since': prompt_changed,
         'queries': n,
@@ -158,6 +166,10 @@ def summarize(path: Path, max_fail_rate: float, min_field_rate: float) -> Dict[s
         'truncated_attempts': sum(1 for a in attempts if a.get('truncated')),
         'keywords_per_query': stats(n_words),
         'step_fields_filled': field_rates,
+        'field_issues': {'checked': issues_checked,
+                         'queries': sum(1 for e in ok if e.field_issues), 'of': len(ok),
+                         'by_field': dict(sorted(issue_fields.items())),
+                         'attempts': sum(1 for a in attempts if a.get('field_issues'))},
         'criteria': {'max_fail_rate': max_fail_rate, 'min_field_rate': min_field_rate,
                      'fail_rate_pass': fail_pass, 'fields_pass': fields_pass,
                      'pass': fail_pass and fields_pass},
@@ -178,25 +190,31 @@ def to_markdown(rows: List[Dict[str, Any]]) -> str:
              f"合格基準：3 回とも失敗した割合 ≤ {c.get('max_fail_rate', 0):.0%}、"
              f"手順の欄が空でない割合 ≥ {c.get('min_field_rate', 0):.0%}（成功したクエリが母数）。"
              '検索の性能は扱わない。', '',
-             '| 台帳 | プロンプト | 推論の量 | 最大トークン | スキーマ | クエリ | 失敗（3 回とも） | 試行/クエリ | '
-             '所要秒/クエリ 平均・中央値 | 出力トークン/試行 中央値 | 推論の字数/試行 中央値 | 打ち切り | 語数 中央値 | 手順の欄が空でない割合 | 合否 |',
-             '|' + '---|' * 15]
+             '| 台帳 | モデル | プロンプト | 推論の量 | 最大トークン | スキーマ | クエリ | 失敗（3 回とも） | 試行/クエリ | '
+             '所要秒/クエリ 平均・中央値 | 出力トークン/試行 中央値 | 推論の字数/試行 中央値 | 打ち切り | 語数 中央値 | '
+             '手順の欄が空でない割合 | 欄の混入（記録だけ） | 合否 |',
+             '|' + '---|' * 17]
     for r in rows:
         s = r['settings'] or {}
         mark = ' ※' if r.get('prompt_changed_since') else ''
         fields = ', '.join(f"{k} {v['filled']}/{v['of']}" for k, v in r['step_fields_filled'].items()) or '-'
         lat = r['latency_s_per_query']
+        fi = r['field_issues']
+        issues = '未検査' if not fi['checked'] else f"{fi['queries']}/{fi['of']}" + (
+            f"（{', '.join(f'{k} {v}' for k, v in fi['by_field'].items())}）" if fi['by_field'] else '')
         lines.append(
-            f"| `{Path(r['ledger']).name}` | {r['prompt']}{mark} | {_fmt(s.get('reasoning_effort'))} | "
+            f"| `{Path(r['ledger']).name}` | {_fmt(s.get('model'))} | {r['prompt']}{mark} | {_fmt(s.get('reasoning_effort'))} | "
             f"{_fmt(s.get('max_new_tokens'))} | {'-' if not s else 'あり' if s.get('json_schema_sha256') else 'なし'} | "
             f"{r['queries']} | {r['failed_all']}（{_fmt((r['failed_all_rate'] or 0) * 100)}%） | "
             f"{_fmt(r['attempts_per_query']['mean'], 2)} | {_fmt(lat['mean'])}・{_fmt(lat['median'])} | "
             f"{_fmt(r['completion_tokens_per_attempt']['median'], 0)} | "
             f"{_fmt(r['reasoning_chars_per_attempt']['median'], 0)} | {r['truncated_attempts']} | "
-            f"{_fmt(r['keywords_per_query']['median'], 0)} | {fields} | "
+            f"{_fmt(r['keywords_per_query']['median'], 0)} | {fields} | {issues} | "
             f"{'合格' if r['criteria']['pass'] else '不合格'} |")
     if any(r.get('prompt_changed_since') for r in rows):
         lines += ['', '※ 台帳の生成後に prompt.py の文面が変わっている（手順の欄は今の文面の欄名で数えている）。']
+    lines += ['', '欄の混入：成功したクエリのうち、検索に使わない欄（B の query_analysis など）に別の欄や JSON が'
+              '入っていたもの（field_issues）。失敗にはしない。validation_version 2 より前の台帳は調べていない（未検査）。']
     lines += ['', '## 失敗の理由（試行単位）', '',
               '| 台帳 | 試行 | ' + ' | '.join(REASONS) + ' |', '|' + '---|' * (len(REASONS) + 2)]
     for r in rows:

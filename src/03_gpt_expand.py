@@ -18,6 +18,7 @@ Usage:
     uv run python src/03_gpt_expand.py --expansions-in results/expansions_<run>.jsonl
     uv run python src/03_gpt_expand.py --prompt cot_agr --backend ollama --seed 42
     uv run python src/03_gpt_expand.py --prompt doc --backend ollama --seed 42   # passage (prompt D)
+    uv run python src/03_gpt_expand.py --prompt a_direct --backend ollama --model <tag> ...  # another Ollama model
 
     # Generation only (no index, no qrels, no pyserini): e.g. on the RTX server
     uv run python src/03_gpt_expand.py --generate-only --dataset miracl-ja-train --sample 500 \
@@ -47,7 +48,10 @@ from urllib.parse import urlparse
 
 from tqdm import tqdm
 
-from llm_backend import BACKEND_CHOICES, REASONING_EFFORTS, LLMBackend, create_backend
+from llm_backend import (
+    BACKEND_CHOICES, OLLAMA_MODEL, REASONING_EFFORTS, TRANSFORMERS_MODEL, LLMBackend, create_backend,
+    ollama_model_tag,
+)
 from prompt import PROMPT_SCHEMAS, PROMPTS
 from qe_common import (
     BM25_B, BM25_K1, PROJECT_ROOT, TOP_K,
@@ -60,7 +64,7 @@ from qe_eval import evaluate_and_save, trec_eval_command
 if TYPE_CHECKING:
     from pyserini.search.lucene import LuceneSearcher
 from query_expansion import (
-    DEFAULT_MAX_NEW_TOKENS, DEFAULT_MAX_RETRIES, DEFAULT_TEMPERATURE,
+    DEFAULT_MAX_NEW_TOKENS, DEFAULT_MAX_RETRIES, DEFAULT_TEMPERATURE, VALIDATION_VERSION,
     Expansion, ExpansionWriter, expand_query, load_expansions, load_meta, meta_path,
 )
 
@@ -245,6 +249,11 @@ def parse_args() -> argparse.Namespace:
         '--prompt', choices=sorted(PROMPTS), default=None,
         help=f"System prompt for expansion (default: {DEFAULT_PROMPT}, or the one in --expansions-in)")
     parser.add_argument(
+        '--model', default=None,
+        help=f"Ollama model tag (default: {OLLAMA_MODEL}). The transformers backend only runs "
+             f"{TRANSFORMERS_MODEL} and refuses any other value. A replay takes the model from the "
+             "ledger's .meta.json")
+    parser.add_argument(
         '--max-retries', type=int, default=DEFAULT_MAX_RETRIES,
         help=f"Maximum LLM attempts per query (default: {DEFAULT_MAX_RETRIES})")
     parser.add_argument(
@@ -321,6 +330,10 @@ def generation_settings(args, prompt_name: str, seed: Optional[int], json_schema
         'reasoning_effort': args.reasoning_effort,
         'seed': seed,
         'attempt_seed_rule': None if seed is None else 'seed*1000+attempt',
+        # Which attempts count as failures (and get retried) depends on the parse /
+        # contamination rules: a ledger must not mix records validated differently.
+        # Absent in meta written before 2026-12-19's contamination checks (version 1)
+        'validation_version': VALIDATION_VERSION,
         'backend': backend_info.get('backend'),
         'model': backend_info.get('model'),
         'model_digest': backend_info.get('model_digest'),
@@ -381,7 +394,7 @@ def main():
     dataset = resolve_common_args(args)
 
     print("=" * 60)
-    print("GPT-OSS-20B Query Expansion" + ("" if args.generate_only else " with BM25 Search"))
+    print("LLM Query Expansion" + ("" if args.generate_only else " with BM25 Search"))
     print("=" * 60)
 
     results_dir = ensure_results_dir(args.results_dir)
@@ -409,7 +422,7 @@ def main():
     print_section("Initializing LLM")
     backend = None
     if needs_llm:
-        backend = create_backend(args.backend)
+        backend = create_backend(args.backend, args.model)
         backend_name = backend.name
         # Check here, before any .meta.json is written (transformers would only fail at the first query)
         if backend_name != 'ollama' and (args.reasoning_effort is not None or args.json_schema):
@@ -435,6 +448,12 @@ def main():
     meta = load_meta(expansions_file) if args.expansions_in else None
     if not needs_llm and meta and meta.get('generation'):
         backend_info['model'] = meta['generation'].get('model')
+    # A replay never calls the LLM, so --model is only a claim about the ledger: refuse a
+    # wrong one rather than record it (a resume is checked by check_resume instead)
+    if (not needs_llm and args.model is not None
+            and backend_info.get('model') not in (None, args.model, ollama_model_tag(args.model))):
+        raise SystemExit(f"✗ --model {args.model} does not match the ledger's model "
+                         f"({backend_info['model']}, from its .meta.json)")
     topics_info = topic_set(args, topics)
     settings = None
     if needs_llm:
