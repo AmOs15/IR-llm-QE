@@ -6,3 +6,5 @@ indexes/
 Memo/
 results/
 *.log
+
+src/src/__pycache__*
