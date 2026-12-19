@@ -18,6 +18,18 @@ Usage:
     uv run python src/03_gpt_expand.py --expansions-in results/expansions_<run>.jsonl
     uv run python src/03_gpt_expand.py --prompt cot_agr --backend ollama --seed 42
     uv run python src/03_gpt_expand.py --prompt doc --backend ollama --seed 42   # passage (prompt D)
+    uv run python src/03_gpt_expand.py --prompt a_direct --backend ollama --model <tag> ...  # another Ollama model
+
+    # Generation only (no index, no qrels, no pyserini): e.g. on the RTX server
+    uv run python src/03_gpt_expand.py --generate-only --dataset miracl-ja-train --sample 500 \
+        --prompt simple --backend ollama --seed 42 --reasoning-effort medium
+    # ...then search and evaluate the ledger on the Mac
+    uv run python src/03_gpt_expand.py --dataset miracl-ja-train --sample 500 --expansions-in <ledger>
+
+Every ledger gets a sidecar <ledger>.meta.json with the generation settings and
+the generating machine (Ollama version, model digest, host). A resume with
+different settings or on another machine is refused: the same seed gives
+different outputs there, so one run must not mix them.
 
 Seeds (--seed): attempt k of every query uses seed*1000+k. Before generating,
 the model is unloaded from Ollama so the run starts from an empty prompt cache.
@@ -29,23 +41,31 @@ outputs (verified 2026-12-08, results/2026-12-08/README.md). A resumed run
 import argparse
 import hashlib
 import json
+from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
-from pyserini.search.lucene import LuceneSearcher
 from tqdm import tqdm
 
-from llm_backend import BACKEND_CHOICES, LLMBackend, create_backend
-from prompt import PROMPTS
+from llm_backend import (
+    BACKEND_CHOICES, OLLAMA_MODEL, REASONING_EFFORTS, TRANSFORMERS_MODEL, LLMBackend, create_backend,
+    ollama_model_tag,
+)
+from prompt import PROMPT_SCHEMAS, PROMPTS
 from qe_common import (
-    BM25_B, BM25_K1, PROJECT_ROOT, QRELS_FILE, TOP_K,
-    add_common_args, ensure_results_dir, load_eval_data, make_run_name,
-    open_searcher, print_section, run_meta,
+    BM25_B, BM25_K1, PROJECT_ROOT, TOP_K,
+    add_common_args, dataset_tag, ensure_results_dir, eval_data_from_args, make_run_name,
+    open_searcher, print_section, resolve_common_args, run_meta, topic_ids_sha256,
 )
 from qe_eval import evaluate_and_save, trec_eval_command
+
+# pyserini / Java are not needed for --generate-only (e.g. on the RTX server)
+if TYPE_CHECKING:
+    from pyserini.search.lucene import LuceneSearcher
 from query_expansion import (
-    DEFAULT_MAX_NEW_TOKENS, DEFAULT_MAX_RETRIES, DEFAULT_TEMPERATURE,
-    Expansion, ExpansionWriter, expand_query, load_expansions,
+    DEFAULT_MAX_NEW_TOKENS, DEFAULT_MAX_RETRIES, DEFAULT_TEMPERATURE, VALIDATION_VERSION,
+    Expansion, ExpansionWriter, expand_query, load_expansions, load_meta, meta_path,
 )
 
 
@@ -70,7 +90,9 @@ def expand_all(
     max_new_tokens: int,
     temperature: float,
     seed: Optional[int] = None,
-    retry_failed: bool = False
+    retry_failed: bool = False,
+    reasoning_effort: Optional[str] = None,
+    json_schema: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Expansion]:
     """
     Expand every topic, reusing cached expansions and calling the LLM for the rest.
@@ -98,7 +120,7 @@ def expand_all(
     for query_id, original_query in tqdm(pending.items(), desc="Expanding"):
         expansion = expand_query(
             query_id, original_query, backend, PROMPTS[prompt_name], prompt_name,
-            max_retries, max_new_tokens, temperature, seed)
+            max_retries, max_new_tokens, temperature, seed, reasoning_effort, json_schema)
         writer.write(expansion)
         expansions[query_id] = expansion
 
@@ -109,7 +131,7 @@ def expand_all(
 # Phase 2: search (BM25)
 # ==========================================
 def search_expanded_queries(
-    searcher: LuceneSearcher,
+    searcher: "LuceneSearcher",
     expansions: Dict[str, Expansion],
     top_k: int = TOP_K
 ) -> Tuple[Dict[str, List[Tuple[str, float]]], List[Tuple[str, str, str]]]:
@@ -227,6 +249,11 @@ def parse_args() -> argparse.Namespace:
         '--prompt', choices=sorted(PROMPTS), default=None,
         help=f"System prompt for expansion (default: {DEFAULT_PROMPT}, or the one in --expansions-in)")
     parser.add_argument(
+        '--model', default=None,
+        help=f"Ollama model tag (default: {OLLAMA_MODEL}). The transformers backend only runs "
+             f"{TRANSFORMERS_MODEL} and refuses any other value. A replay takes the model from the "
+             "ledger's .meta.json")
+    parser.add_argument(
         '--max-retries', type=int, default=DEFAULT_MAX_RETRIES,
         help=f"Maximum LLM attempts per query (default: {DEFAULT_MAX_RETRIES})")
     parser.add_argument(
@@ -238,6 +265,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         '--seed', type=int, default=None,
         help="Run seed; attempt k uses seed*1000+k (default: none, as in the 11/19 run)")
+    parser.add_argument(
+        '--reasoning-effort', choices=REASONING_EFFORTS, default=None,
+        help="gpt-oss reasoning level, fixed for every prompt in a comparison "
+             "(default: not sent = the model's default, as in E1)")
+    parser.add_argument(
+        '--json-schema', action='store_true',
+        help="Constrain the final answer to the prompt's schema in prompt.PROMPT_SCHEMAS")
+    parser.add_argument(
+        '--generate-only', action='store_true',
+        help="Only write the ledger: no index, qrels, search or evaluation (no pyserini / Java needed)")
     parser.add_argument(
         '--retry-failed', action='store_true',
         help="With --expansions-in, also regenerate cached queries that failed every attempt "
@@ -270,6 +307,74 @@ def resolve_prompt(requested: Optional[str], cached: Dict[str, Expansion]) -> st
     return requested or DEFAULT_PROMPT
 
 
+def server_host(backend_info: Dict[str, Any]) -> Optional[str]:
+    """The machine that runs the model: the Ollama server, or this host for local runs."""
+    base_url = backend_info.get('base_url')
+    host = urlparse(base_url).hostname if base_url else None
+    if host in (None, 'localhost', '127.0.0.1', '::1'):
+        return backend_info.get('client_host')
+    return host
+
+
+def generation_settings(args, prompt_name: str, seed: Optional[int], json_schema,
+                        backend_info: Dict[str, Any]) -> Dict[str, Any]:
+    """Everything that changes what the LLM outputs. Must match to resume a ledger."""
+    return {
+        'prompt': prompt_name,
+        'prompt_sha256': hashlib.sha256(PROMPTS[prompt_name].encode('utf-8')).hexdigest()[:16],
+        'json_schema_sha256': None if json_schema is None else
+            hashlib.sha256(json.dumps(json_schema, sort_keys=True).encode('utf-8')).hexdigest()[:16],
+        'temperature': args.temperature,
+        'max_new_tokens': args.max_new_tokens,
+        'max_retries': args.max_retries,
+        'reasoning_effort': args.reasoning_effort,
+        'seed': seed,
+        'attempt_seed_rule': None if seed is None else 'seed*1000+attempt',
+        # Which attempts count as failures (and get retried) depends on the parse /
+        # contamination rules: a ledger must not mix records validated differently.
+        # Absent in meta written before 2026-12-19's contamination checks (version 1)
+        'validation_version': VALIDATION_VERSION,
+        'backend': backend_info.get('backend'),
+        'model': backend_info.get('model'),
+        'model_digest': backend_info.get('model_digest'),
+        'ollama_version': backend_info.get('ollama_version'),
+        'server_host': server_host(backend_info),
+    }
+
+
+def topic_set(args, topics: Dict[str, str]) -> Dict[str, Any]:
+    """Which topics the ledger is for (--limit may grow on resume; the rest must match)."""
+    return {'dataset': args.dataset, 'sample': args.sample,
+            'sample_seed': args.sample_seed if args.sample is not None else None}
+
+
+# Filled by a quick HTTP probe that may fail for a moment: None there means "unknown"
+PROBED_SETTINGS = ('model_digest', 'ollama_version')
+
+
+def check_resume(meta: Optional[Dict[str, Any]], settings: Dict[str, Any], topics_info: Dict[str, Any]) -> None:
+    """Refuse to append to a ledger made with other settings, topics or on another machine."""
+    if meta is None:
+        print("⚠ The ledger has no .meta.json (made before 2026-12-19): settings cannot be checked")
+        return
+    diffs = [f"{k}: ledger={meta['topics'].get(k)!r}, now={v!r}"
+             for k, v in topics_info.items() if meta['topics'].get(k) != v]
+    old = meta.get('generation')
+    if old is None:
+        print("⚠ The ledger has records with unknown settings (made before 2026-12-19): "
+              "generation settings cannot be checked")
+    else:
+        diffs += [f"{k}: ledger={old.get(k)!r}, now={v!r}" for k, v in settings.items()
+                  if old.get(k) != v and not (k in PROBED_SETTINGS and None in (old.get(k), v))]
+    if diffs:
+        raise SystemExit("✗ Cannot resume this ledger: it was generated differently\n  "
+                         + "\n  ".join(diffs) + "\n  Start a new ledger instead")
+
+
+def write_meta(ledger: Path, meta: Dict[str, Any]) -> None:
+    meta_path(ledger).write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding='utf-8')
+
+
 def resolve_seed(requested: Optional[int], cached: Dict[str, Expansion]) -> Optional[int]:
     """Pick the run seed, refusing to mix seeds within one expansions file."""
     if not cached:
@@ -286,15 +391,16 @@ def resolve_seed(requested: Optional[int], cached: Dict[str, Expansion]) -> Opti
 def main():
     """Main function to run LLM-based query expansion, search, and evaluation."""
     args = parse_args()
+    dataset = resolve_common_args(args)
 
     print("=" * 60)
-    print("GPT-OSS-20B Query Expansion with BM25 Search")
+    print("LLM Query Expansion" + ("" if args.generate_only else " with BM25 Search"))
     print("=" * 60)
 
     results_dir = ensure_results_dir(args.results_dir)
 
     print_section("Loading Data")
-    topics, qrels = load_eval_data(args.limit)
+    topics, qrels = eval_data_from_args(args, need_qrels=not args.generate_only)
 
     cached = {}
     if args.expansions_in is not None:
@@ -304,13 +410,24 @@ def main():
     # The ledger's seed wins: replays and resumes are named and recorded with it
     seed = resolve_seed(args.seed, cached)
     needs_llm = any(needs_generation(qid, cached, args.retry_failed) for qid in topics)
+    json_schema = None
+    if args.json_schema:
+        if prompt_name not in PROMPT_SCHEMAS:
+            raise SystemExit(f"✗ --json-schema: prompt.PROMPT_SCHEMAS has no schema for '{prompt_name}'")
+        json_schema = PROMPT_SCHEMAS[prompt_name]
+    if args.generate_only and not needs_llm:
+        raise SystemExit("✗ --generate-only: every query is already in the ledger (nothing to generate)")
 
     # Resolve the backend first: it is part of the run name
     print_section("Initializing LLM")
     backend = None
     if needs_llm:
-        backend = create_backend(args.backend)
+        backend = create_backend(args.backend, args.model)
         backend_name = backend.name
+        # Check here, before any .meta.json is written (transformers would only fail at the first query)
+        if backend_name != 'ollama' and (args.reasoning_effort is not None or args.json_schema):
+            raise SystemExit("✗ --reasoning-effort and --json-schema need --backend ollama "
+                             f"(resolved backend: {backend_name}). On the RTX server pass --backend ollama")
         backend_info = backend.describe()
     else:
         cached_backends = sorted({cached[qid].backend for qid in topics})
@@ -319,8 +436,45 @@ def main():
         print(f"All queries are cached: replaying without the LLM (backend: {backend_name})")
 
     seed_tag = "" if seed is None else f"_seed{seed}"
-    run_name, timestamp = make_run_name(f"gpt_expand_{prompt_name}_{backend_name}{seed_tag}", args.run_name)
+    run_name, timestamp = make_run_name(
+        f"gpt_expand_{dataset_tag(args)}{prompt_name}_{backend_name}{seed_tag}", args.run_name)
     expansions_file = args.expansions_in or results_dir / f"expansions_{run_name}.jsonl"
+    # ExpansionWriter appends: a fixed --run-name would silently add a second run's
+    # records to an old ledger. Appending is only allowed through --expansions-in.
+    if args.expansions_in is None and expansions_file.exists():
+        raise SystemExit(f"✗ {expansions_file} already exists. Pass it via --expansions-in to "
+                         f"resume or replay it, or choose another --run-name")
+
+    meta = load_meta(expansions_file) if args.expansions_in else None
+    if not needs_llm and meta and meta.get('generation'):
+        backend_info['model'] = meta['generation'].get('model')
+    # A replay never calls the LLM, so --model is only a claim about the ledger: refuse a
+    # wrong one rather than record it (a resume is checked by check_resume instead)
+    if (not needs_llm and args.model is not None
+            and backend_info.get('model') not in (None, args.model, ollama_model_tag(args.model))):
+        raise SystemExit(f"✗ --model {args.model} does not match the ledger's model "
+                         f"({backend_info['model']}, from its .meta.json)")
+    topics_info = topic_set(args, topics)
+    settings = None
+    if needs_llm:
+        settings = generation_settings(args, prompt_name, seed, json_schema, backend_info)
+        # A meta without records (crash before the first query) is checked too
+        if cached or meta is not None:
+            check_resume(meta, settings, topics_info)
+        if meta is None:
+            # Records made before .meta.json existed have unknown settings: do not
+            # claim today's settings for them (generation stays null)
+            meta = {'generation': None if cached else settings, 'topics': topics_info,
+                    'legacy_records': len(cached), 'sessions': []}
+        meta['sessions'].append({
+            'started': timestamp.isoformat(), 'finished': None, 'generation': settings,
+            'client_host': backend_info.get('client_host'), 'base_url': backend_info.get('base_url'),
+            'topics': len(topics), 'topic_ids_sha256': topic_ids_sha256(topics),
+            'limit': args.limit, 'retry_failed': args.retry_failed,
+            'unloaded_before_generation': not args.no_unload,
+        })
+        # Written before the long loop, so a crash still leaves the settings next to the ledger
+        write_meta(expansions_file, meta)
 
     print(f"\nRun name: {run_name}")
     print(f"Timestamp: {timestamp.isoformat()}")
@@ -330,11 +484,17 @@ def main():
     print(f"Max new tokens: {args.max_new_tokens}")
     print(f"Temperature: {args.temperature}")
     print(f"Seed: {seed}")
-    print(f"BM25: k1={args.k1}, b={args.b}")
+    print(f"Reasoning effort: {args.reasoning_effort or 'model default'}")
+    print(f"JSON schema: {'yes' if json_schema else 'no'}")
+    print(f"Dataset: {dataset.name}" + (f" (--sample {args.sample}, seed {args.sample_seed})" if args.sample is not None else ""))
+    if not args.generate_only:
+        print(f"BM25: k1={args.k1}, b={args.b}")
     print(f"Expansions: {expansions_file}")
 
-    print_section("Initializing BM25 Searcher")
-    searcher = open_searcher(args.index, k1=args.k1, b=args.b)
+    searcher = None
+    if not args.generate_only:
+        print_section("Initializing BM25 Searcher")
+        searcher = open_searcher(args.index, k1=args.k1, b=args.b)
 
     if needs_llm:
         if cached and seed is not None:
@@ -349,7 +509,24 @@ def main():
     with ExpansionWriter(expansions_file) as writer:
         expansions = expand_all(
             topics, cached, backend, prompt_name, writer,
-            args.max_retries, args.max_new_tokens, args.temperature, seed, args.retry_failed)
+            args.max_retries, args.max_new_tokens, args.temperature, seed, args.retry_failed,
+            args.reasoning_effort, json_schema)
+
+    if needs_llm:
+        meta['sessions'][-1]['finished'] = datetime.now().isoformat()
+        write_meta(expansions_file, meta)
+
+    if args.generate_only:
+        n_ok = sum(1 for qid in topics if expansions[qid].ok)
+        print_section("Generation Complete")
+        print(f"  Expanded: {n_ok}/{len(topics)} queries (failed every attempt: {len(topics) - n_ok})")
+        print(f"  Ledger  : {expansions_file}")
+        print(f"  Meta    : {meta_path(expansions_file)}")
+        print("\nSearch and evaluate it where the index is (same --dataset / --sample):")
+        print(f"  uv run python src/03_gpt_expand.py --dataset {args.dataset}"
+              + (f" --sample {args.sample} --sample-seed {args.sample_seed}" if args.sample is not None else "")
+              + f" --expansions-in {expansions_file}")
+        return 0
 
     print_section("Searching")
     results, skipped_queries = search_expanded_queries(searcher, expansions, top_k=TOP_K)
@@ -374,7 +551,7 @@ def main():
         parameters={'bm25_k1': args.k1, 'bm25_b': args.b, 'top_k': TOP_K},
         model=backend_info.get('model'),
         query_expansion=prompt_name,
-        max_retries=args.max_retries if needs_llm else None,
+        max_retries=args.max_retries if needs_llm else ((meta or {}).get('generation') or {}).get('max_retries'),
         num_queries_total=len(topics),
         num_queries_processed=len(results),
         num_queries_skipped=len(skipped_queries),
@@ -384,16 +561,15 @@ def main():
             **run_meta(args),
             **backend_info,
             'prompt': prompt_name,
-            # On a replay the ledger does not record these, and today's CLI values
-            # and prompt text may differ from the ones that produced it: leave them null
-            **({'prompt_sha256': hashlib.sha256(PROMPTS[prompt_name].encode('utf-8')).hexdigest()[:16],
-                'temperature': args.temperature,
-                'max_new_tokens': args.max_new_tokens,
-                'max_retries': args.max_retries}
-               if needs_llm else
-               {'prompt_sha256': None, 'temperature': None, 'max_new_tokens': None, 'max_retries': None}),
+            # Generation settings: this run's when it generated, else the ledger's
+            # .meta.json. Older ledgers have no meta: then null, not today's CLI values
+            **{k: v for k, v in (settings or (meta or {}).get('generation')
+                                 or {'prompt_sha256': None, 'temperature': None,
+                                     'max_new_tokens': None, 'max_retries': None}).items()
+               if k not in ('prompt', 'backend', 'model')},
             'seed': seed,
             'attempt_seed_rule': None if seed is None else 'seed*1000+attempt',
+            'topic_ids_sha256': topic_ids_sha256(topics),
             'retry_failed': bool(needs_llm and args.retry_failed),
             'unloaded_before_generation': bool(needs_llm and not args.no_unload),
             'resumed': bool(needs_llm and cached),
@@ -408,7 +584,7 @@ def main():
         print(f"  {kind:10s}: {path}")
 
     print("\nOfficial evaluation (run from project root):")
-    print(f"  {trec_eval_command(files['trec'], QRELS_FILE, PROJECT_ROOT)}")
+    print(f"  {trec_eval_command(files['trec'], dataset.qrels, PROJECT_ROOT)}")
 
     print_section("GPT Query Expansion Run Complete!")
     return 0

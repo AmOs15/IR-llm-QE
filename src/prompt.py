@@ -119,15 +119,225 @@ PROMPT_DOC_TEMPLATE = """
 </instruction>
 """
 
+# ==========================================
+# 新しいプロンプト A・B・C（2026-12-19〜。experiment-design §4.2、methods §5.2）
+#
+# ここより上の simple / cot_agr / cot_virtual / doc は E1 の再現のために一切変えない。
+# 新しい A・B・C は、隣り合う違いが 1 要因になるように、次の部品を組み合わせて作る。
+#
+#   部品                          A   B   C
+#   ROLE（役割）                   ○   ○   ○   3 つで同じ文
+#   手順（3 ステップ）              ―   B   C   A→B：手順の指示の有無
+#                                              B→C：何を書くか（言い換え中心か、答えに向いた内容か）
+#   KW_SELECTION / KW_QUALITY      ○   ○   ○   語の選び方・品質管理（共通）
+#   KW_PROHIBITIONS                ○   ○   ○   禁止事項（共通）
+#   事実の扱い                      AB  AB  C   A・B：捏造の禁止 / C：仮の回答での推測を許す（B→C の違いに含める）
+#   KW_OUTPUT_RULES                ○   ○   ○   JSON オブジェクト 1 つ、`{` で始める、タグなし
+#   欄の説明                        A   B   C   keywords の説明は 3 つで同じ文
+#
+# - 出力は `{` で始まる JSON オブジェクト。E1 で `[` で始まる出力が Ollama の 500 エラー
+#   （error parsing tool call）を起こしたため。`<thought>` などのタグは gpt-oss が無視したので使わない。
+# - ステップの中身は欄（query_analysis / candidates / removed / answer）として書かせ、埋まっているかで
+#   手順を踏んだかを全件で数える（pilot_summary.py）。検索に使うのは keywords だけ。
+# - 既存の COMMON_CONSTRAINTS は変えず、新しい共通制約のブロックを別に作る。
+# - 欄名に `analysis` を使わない（B は `query_analysis`）。gpt-oss の harmony 形式では推論の欄が
+#   「analysis」チャネルなので、欄名が analysis だと、モデルがその欄の中身を推論の欄に日本語で書いて
+#   最終の出力を出さずに止まった（12/19 の試行：dev 3 件 × 3 試行 × スキーマあり・なしの 18 試行すべて
+#   空の出力。手順の文面を直しても欄名が analysis のままでは 3/3 空。query_analysis で解消）。
+# - 「各ステップの結果は推論の中ではなく最終の出力の欄に書く」と明示する（B・C で同じ文）。
+# ==========================================
+
+KW_ROLE = """
+<system_role>
+あなたは検索エンジンのための「クエリ拡張モジュール」です。
+ユーザーの検索クエリに対して、関連する文書を見つけやすくするための拡張語句を生成します。
+</system_role>
+"""
+
+# 語の選び方と品質管理（A・B・C で共通）
+KW_SELECTION = """
+1. **拡張語の選定基準**:
+   - **同義語・言い換え**: 文脈を変えずに置き換え可能な語（例: "スマホ" -> "スマートフォン"）。
+   - **下位・具体化**: クエリが広範な場合、検索意図に含まれる具体的な固有名詞や用語。
+   - **表記揺れ**: 漢字/かな/カタカナ、アルファベットの別表記。
+   - **関連語**: 関連する文書に現れやすい、密接に関連するキーワード。
+"""
+
+# 禁止事項（A・B・C で共通）。事実の扱いの 1 行は KW_FACT_* で別に足す
+KW_PROHIBITIONS = """
+2. **禁止事項**:
+   - クエリの意図と逆の意味を持つ語（対義語）は入れないこと。
+   - 文章やフレーズ（文）は入れないこと。keywords の要素は単語または短い複合語（名詞句）に限ること。
+   - ストップワード（これ、それ、方法、理由など）だけの語は入れないこと。
+"""
+
+# A・B：既存の共通制約と同じく、クエリにない事実の捏造を禁止する
+KW_FACT_NO_FABRICATION = """   - クエリに含まれていない「独自の新しい事実」を捏造しないこと（ハルシネーション防止）。
+"""
+
+# C：捏造の禁止を外し、仮の回答（answer）では推測を許す。
+# 理由：C は「クエリへの回答を仮に書き、そこから語を抜き出す」プロンプトで、回答はふつう
+# クエリにない事実（人名、地名、年など）を含む。捏造の禁止を残すと、モデルは回答を書けないか、
+# クエリの言い換えに戻ってしまい、B との違い（答えに向いた内容）が消える。
+# 単に外すだけだと、推論型の gpt-oss は「分からないので書かない」と避けることがあるので、
+# 推測でよいと明示する（Query2doc / HyDE と同じく、回答の正しさは問わない）。
+# → この 1 行の差し替え（禁止 → 推測の許可）は、B → C の違い（出す内容）に含まれる。
+#   論文では「B と C の違いは、出す内容と、それに伴う事実の扱い」と記述する。
+KW_FACT_HYPOTHETICAL = """   - answer は検索のための仮の回答です。確信のない事実（人名、地名、年、数値など）も推測で書いてよく、正しさは問いません。
+"""
+
+KW_QUALITY = """
+3. **品質管理**:
+   - 重複する語は除去すること。
+   - keywords の配列は、検索における重要度が高い順（確信度が高い順）に並べること。
+"""
+
+# 出力の形式（A・B・C で共通）。欄の中身は各プロンプトの <output_format> で示す
+KW_OUTPUT_RULES = """
+4. **出力形式**:
+   - 出力は、指定した欄を持つ JSON オブジェクト 1 つだけにすること。`{` で始めて `}` で終えること。
+   - JSON の前後に説明文、挨拶、Markdown のコードブロック記号（```json 等）、タグ（<thought> 等）を付けないこと。
+   - 文字列の欄は日本語で書くこと。配列の欄は文字列の配列にすること。
+"""
+
+
+def _kw_constraints(fact_rule: str) -> str:
+    """New common constraint block shared by A / B / C (only the fact rule differs, A·B vs C)."""
+    return ("\n# Output Guidelines (共通制約)\n"
+            + KW_SELECTION + KW_PROHIBITIONS + fact_rule + KW_QUALITY + KW_OUTPUT_RULES)
+
+
+KW_CONSTRAINTS_AB = _kw_constraints(KW_FACT_NO_FABRICATION)
+KW_CONSTRAINTS_C = _kw_constraints(KW_FACT_HYPOTHETICAL)
+
+# keywords 欄の説明（A・B・C で同じ文）
+KW_FIELD_KEYWORDS = "- keywords: 検索に使う拡張語句の配列（共通制約に従い、重要度が高い順）。"
+
+# ------------------------------------------
+# A：単純型（a_direct）。手順を指示せず、拡張語を直接出させる
+# ------------------------------------------
+PROMPT_A_DIRECT_TEMPLATE = f"""{KW_ROLE}
+<constraints>
+{KW_CONSTRAINTS_AB}
+</constraints>
+
+<output_format>
+次の欄を持つ JSON オブジェクトを出力してください。
+{{"keywords": ["語句1", "語句2", ...]}}
+{KW_FIELD_KEYWORDS}
+</output_format>
+
+<instruction>
+入力されたクエリに対して、共通制約に従って検索に有用な拡張語を keywords に出力してください。
+</instruction>
+"""
+
+# ------------------------------------------
+# B：手順型（b_steps）。分析 → 候補を幅広く → ノイズを除いて絞る。各ステップを欄に書かせる。
+# A との違いは <process> と、それを書く欄（query_analysis / candidates / removed）だけ。
+# （旧 cot_agr の後継だが、原論文の AGR ではないので AGR とは呼ばない）
+# ------------------------------------------
+PROMPT_B_STEPS_TEMPLATE = f"""{KW_ROLE}
+<process>
+次の 3 ステップで拡張語を作ってください。各ステップの結果は、推論の中ではなく、最終の出力（JSON オブジェクト）の欄に書いてください。
+Step 1. **分析**: クエリの検索意図、重要なエンティティ、制約条件（時期・場所など）を分析し、query_analysis 欄に書く。
+Step 2. **候補**: 分析にもとづき、同義語・言い換え、具体的な固有名詞や用語、表記揺れ、関連語を幅広く挙げ、candidates 欄に書く。
+Step 3. **絞り込み**: 候補のうち、検索のノイズになる語や共通制約に反する語を除いて removed 欄に入れ、残った語を keywords 欄にする。
+</process>
+
+<constraints>
+{KW_CONSTRAINTS_AB}
+</constraints>
+
+<output_format>
+次の欄を持つ JSON オブジェクトを、この欄の順で出力してください。
+{{"query_analysis": "...", "candidates": ["語句1", ...], "removed": ["語句", ...], "keywords": ["語句1", "語句2", ...]}}
+- query_analysis: Step 1 の分析（日本語で 100〜200 字程度）。
+- candidates: Step 2 で挙げた候補の配列（keywords より多く、幅広く）。
+- removed: Step 3 で candidates から除いた語の配列。
+{KW_FIELD_KEYWORDS}
+</output_format>
+
+<instruction>
+入力されたクエリに対して、上の 3 ステップを順に行い、共通制約に従って各欄を出力してください。
+</instruction>
+"""
+
+# ------------------------------------------
+# C：仮想回答型（c_answer）。仮の回答を書く → 語を幅広く抜き出す → ノイズを除いて絞る。
+# B との違いは、Step 1・2 で何を書くか（分析と言い換え中心の候補 → 仮の回答とそこからの抽出）と、
+# 事実の扱い（KW_FACT_HYPOTHETICAL）。3 ステップの構造、共通制約の残り、出力の約束は B と同じ。
+# 欄は answer と keywords だけ（Step 2・3 の途中経過は欄にしない。methods §5.2 の表のとおり）。
+# ------------------------------------------
+PROMPT_C_ANSWER_TEMPLATE = f"""{KW_ROLE}
+<process>
+次の 3 ステップで拡張語を作ってください。各ステップの結果は、推論の中ではなく、最終の出力（JSON オブジェクト）の欄に書いてください。
+Step 1. **仮の回答**: クエリに対する回答となる短い文章を、百科事典の記述のように仮に書き、answer 欄に書く。
+Step 2. **抽出**: answer の中から、検索に有用な語（固有名詞、専門用語、言い換え、関連語など）を幅広く抜き出す。
+Step 3. **絞り込み**: 抜き出した語のうち、検索のノイズになる語や共通制約に反する語を除き、残った語を keywords 欄にする。
+</process>
+
+<constraints>
+{KW_CONSTRAINTS_C}
+</constraints>
+
+<output_format>
+次の欄を持つ JSON オブジェクトを、この欄の順で出力してください。
+{{"answer": "...", "keywords": ["語句1", "語句2", ...]}}
+- answer: Step 1 の仮の回答（日本語で 100〜200 字程度）。
+{KW_FIELD_KEYWORDS}
+</output_format>
+
+<instruction>
+入力されたクエリに対して、上の 3 ステップを順に行い、共通制約に従って各欄を出力してください。
+</instruction>
+"""
+
+
 PROMPTS = {
     'simple': PROMPT_SIMPLE_TEMPLATE,
     'cot_agr': PROMPT_COT_AGR_TEMPLATE,
     'cot_virtual': PROMPT_COT_VIRTUAL_ANSWER_TEMPLATE,
     'doc': PROMPT_DOC_TEMPLATE,
+    # 2026-12-19〜（E1 では未使用）
+    'a_direct': PROMPT_A_DIRECT_TEMPLATE,
+    'b_steps': PROMPT_B_STEPS_TEMPLATE,
+    'c_answer': PROMPT_C_ANSWER_TEMPLATE,
 }
 
 # Prompts whose output is a passage, not a JSON array of words
 PASSAGE_PROMPTS = {'doc'}
+
+# Prompts whose output is a JSON object {"...": ..., "keywords": [...]}: field names in
+# output order. keywords becomes Expansion.words, every other field Expansion.fields.
+OBJECT_PROMPT_FIELDS = {
+    'a_direct': ['keywords'],
+    'b_steps': ['query_analysis', 'candidates', 'removed', 'keywords'],
+    'c_answer': ['answer', 'keywords'],
+}
+OBJECT_PROMPTS = set(OBJECT_PROMPT_FIELDS)
+# Fields holding text; every other field is an array of strings
+TEXT_FIELDS = {'query_analysis', 'answer'}
+
+
+def _object_schema(fields) -> dict:
+    """
+    JSON schema of an object prompt: all fields required, nothing else, arrays of strings.
+    keywords must have at least one item (2026-12-19: an empty list was only caught by a
+    retry); candidates is left unconstrained and removed may legitimately be empty.
+    """
+    props = {f: {'type': 'string'} if f in TEXT_FIELDS
+             else {'type': 'array', 'items': {'type': 'string'}} for f in fields}
+    if 'keywords' in props:
+        props['keywords']['minItems'] = 1
+    return {'type': 'object', 'properties': props, 'required': list(fields),
+            'additionalProperties': False}
+
+
+# JSON schema per prompt for constrained decoding (03_gpt_expand.py --json-schema).
+# Property order = output order (Ollama generates the properties in this order).
+# E1 (simple / cot_agr) ran without schemas.
+PROMPT_SCHEMAS: dict = {name: _object_schema(fields) for name, fields in OBJECT_PROMPT_FIELDS.items()}
 
 
 # 過去のプロンプト

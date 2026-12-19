@@ -168,8 +168,10 @@ def evaluate_results(
     return metrics
 
 
-def baseline_comparison(metrics: Dict[str, float]) -> Dict[str, float]:
-    """Differences from MEASURED_BASELINE, keyed as <metric>_diff."""
+def baseline_comparison(metrics: Dict[str, float], compare: bool = True) -> Dict[str, float]:
+    """Differences from MEASURED_BASELINE, keyed as <metric>_diff ({} when not comparable)."""
+    if not compare:
+        return {}
     return {
         f"{metric_name}_diff": metrics[metric_name] - baseline_value
         for metric_name, baseline_value in MEASURED_BASELINE.items()
@@ -183,6 +185,7 @@ def save_evaluation_json(
     run_name: str,
     timestamp: str,
     parameters: Dict[str, Any],
+    compare: bool = True,
     **extra: Any
 ) -> None:
     """
@@ -194,16 +197,17 @@ def save_evaluation_json(
         run_name: Name of the run
         timestamp: ISO format timestamp
         parameters: Search parameters (BM25, RM3, ...) used
+        compare: Whether the MIRACL-ja dev baseline applies (False for other datasets)
         **extra: Script-specific fields (num_queries, environment, ...)
     """
     report = {
         'run_name': run_name,
         'timestamp': timestamp,
         'metrics': metrics,
-        'baseline_comparison': baseline_comparison(metrics),
+        'baseline_comparison': baseline_comparison(metrics, compare),
         'parameters': parameters,
         **extra,
-        'measured_baseline': MEASURED_BASELINE,
+        'measured_baseline': MEASURED_BASELINE if compare else None,
         'official_miracl_baseline': OFFICIAL_MIRACL_BM25_JA,
     }
 
@@ -213,7 +217,8 @@ def save_evaluation_json(
 
 def save_evaluation_csv(
     metrics: Dict[str, float],
-    output_file: Path
+    output_file: Path,
+    compare: bool = True
 ) -> None:
     """
     Save evaluation results in CSV format.
@@ -230,7 +235,7 @@ def save_evaluation_csv(
 
         # Write metrics
         for metric_name, value in sorted(metrics.items()):
-            baseline_value = MEASURED_BASELINE.get(metric_name, None)
+            baseline_value = MEASURED_BASELINE.get(metric_name, None) if compare else None
 
             if baseline_value is not None:
                 diff = value - baseline_value
@@ -239,19 +244,20 @@ def save_evaluation_csv(
                 writer.writerow([metric_name, f"{value:.4f}", '-', '-'])
 
 
-def print_evaluation_summary(metrics: Dict[str, float]) -> None:
+def print_evaluation_summary(metrics: Dict[str, float], compare: bool = True) -> None:
     """
     Print evaluation results to stdout.
 
     Args:
         metrics: Dictionary of metric names to values
+        compare: Show the difference from the MIRACL-ja dev baseline
     """
     print("\n" + "=" * 60)
     print("Evaluation Results")
     print("=" * 60)
 
     for metric_name, value in sorted(metrics.items()):
-        baseline_value = MEASURED_BASELINE.get(metric_name)
+        baseline_value = MEASURED_BASELINE.get(metric_name) if compare else None
 
         if baseline_value is not None:
             diff = value - baseline_value
@@ -312,12 +318,16 @@ def evaluate_and_save(
     save_trec_results(results, files['trec'], run_name)
 
     metrics = evaluate_results(results, qrels)
+    # The baseline numbers are MIRACL-ja dev's: on another dataset the comparison means nothing
+    env = extra.get('environment') or {}
+    compare = (env.get('dataset') == 'miracl-ja-dev' and env.get('limit') is None
+               and env.get('sample') is None and env.get('index') == 'miracl-v1.0-ja')
 
     print(f"Saving JSON to {files['json']}...")
-    save_evaluation_json(metrics, files['json'], run_name, timestamp, parameters, **extra)
+    save_evaluation_json(metrics, files['json'], run_name, timestamp, parameters, compare, **extra)
 
     print(f"Saving CSV to {files['csv']}...")
-    save_evaluation_csv(metrics, files['csv'])
+    save_evaluation_csv(metrics, files['csv'], compare)
 
-    print_evaluation_summary(metrics)
+    print_evaluation_summary(metrics, compare)
     return files

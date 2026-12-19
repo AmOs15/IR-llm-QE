@@ -19,9 +19,9 @@ Usage:
 import argparse
 
 from qe_common import (
-    BM25_B, BM25_K1, PROJECT_ROOT, QRELS_FILE, TOP_K,
-    add_common_args, ensure_results_dir, load_eval_data, make_run_name,
-    open_searcher, print_section, run_meta, search_queries,
+    BM25_B, BM25_K1, PROJECT_ROOT, TOP_K,
+    add_common_args, dataset_tag, ensure_results_dir, eval_data_from_args, make_run_name,
+    open_searcher, print_section, resolve_common_args, run_meta, search_queries,
 )
 from qe_eval import evaluate_and_save, trec_eval_command
 
@@ -41,12 +41,13 @@ def parse_args() -> argparse.Namespace:
 def main():
     """Main function to run RM3 query expansion search and evaluation."""
     args = parse_args()
+    dataset = resolve_common_args(args)
 
     print("=" * 60)
     print("RM3 Pseudo-Relevance Feedback Search and Evaluation")
     print("=" * 60)
 
-    run_name, timestamp = make_run_name("rm3", args.run_name)
+    run_name, timestamp = make_run_name(f"{dataset_tag(args)}rm3", args.run_name)
     results_dir = ensure_results_dir(args.results_dir)
 
     print(f"\nRun name: {run_name}")
@@ -54,7 +55,7 @@ def main():
     print(f"Query expansion: RM3 (Relevance Model 3)")
 
     print_section("Loading Data")
-    topics, qrels = load_eval_data(args.limit)
+    topics, qrels = eval_data_from_args(args)
 
     print_section("Initializing BM25 Searcher with RM3")
     searcher = open_searcher(args.index)
@@ -92,7 +93,7 @@ def main():
         print(f"  {kind:5s}: {path}")
 
     print("\nOfficial evaluation (run from project root):")
-    print(f"  {trec_eval_command(files['trec'], QRELS_FILE, PROJECT_ROOT)}")
+    print(f"  {trec_eval_command(files['trec'], dataset.qrels, PROJECT_ROOT)}")
 
     print_section("RM3 Query Expansion Run Complete!")
     return 0
