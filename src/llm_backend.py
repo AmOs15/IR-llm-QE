@@ -148,21 +148,54 @@ class OllamaBackend:
         Unload the model from Ollama so the next request starts from an empty
         KV cache (same effect as `ollama stop <model>`), and wait until it is gone.
         """
+        import socket
         import time
+        import urllib.error
+        # While Ollama unloads a big model (e.g. qwen3.8:27b, 19 GB) its API can
+        # answer slowly. A slow or dropped answer is not a failure here: retry
+        # until a wall-clock deadline instead of crashing the run.
+        transient = (TimeoutError, socket.timeout, urllib.error.URLError, ConnectionError)
+        request_attempts, request_timeout = 3, 120
+        poll_timeout, deadline_s = 30, 180
+
         body = json.dumps({"model": self.model, "keep_alive": 0}).encode()
         req = urllib.request.Request(
             f"{self.base_url}/api/generate", data=body,
             headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            resp.read()
-        for _ in range(60):
-            with urllib.request.urlopen(f"{self.base_url}/api/ps", timeout=5) as resp:
-                loaded = [m.get("name") for m in json.load(resp).get("models", [])]
-            if self.model not in loaded:
-                print(f"✓ Unloaded {self.model} from Ollama (next request loads it fresh)")
-                return
+        for attempt in range(1, request_attempts + 1):
+            try:
+                with urllib.request.urlopen(req, timeout=request_timeout) as resp:
+                    resp.read()
+                break
+            except transient as e:
+                if attempt == request_attempts:
+                    raise SystemExit(f"✗ Could not ask Ollama to unload {self.model} "
+                                     f"after {request_attempts} attempts ({e})")
+                print(f"⚠ Unload request for {self.model} failed ({e}); "
+                      f"retrying ({attempt}/{request_attempts})")
+                time.sleep(1)
+
+        deadline = time.monotonic() + deadline_s
+        answered, last_error = False, None
+        while True:
+            try:
+                with urllib.request.urlopen(f"{self.base_url}/api/ps",
+                                            timeout=poll_timeout) as resp:
+                    loaded = [m.get("name") for m in json.load(resp).get("models", [])]
+            except transient as e:
+                last_error = e
+            else:
+                answered = True
+                if self.model not in loaded:
+                    print(f"✓ Unloaded {self.model} from Ollama (next request loads it fresh)")
+                    return
+            if time.monotonic() >= deadline:
+                break
             time.sleep(1)
-        raise SystemExit(f"✗ {self.model} is still loaded in Ollama after 60 s")
+        if not answered:
+            raise SystemExit(f"✗ Ollama did not answer /api/ps for {deadline_s} s "
+                             f"while unloading {self.model} ({last_error})")
+        raise SystemExit(f"✗ {self.model} is still loaded in Ollama after {deadline_s} s")
 
 
 # ==========================================
